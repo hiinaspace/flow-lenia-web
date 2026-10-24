@@ -148,6 +148,27 @@ for arm, (title, blurb) in ARMS.items():
 <p class="k">{len(rows)} evaluations · {cells} archive cells · palette <code>overnight-{arm}</code></p>
 <div class="grid">{''.join(cards)}</div>{assay_html}{census_html}</section>''')
 
+def qd(arm_dir, ranges, limit):
+    """Coverage and QD-score of the first `limit` evaluations of an arm on a
+    20x20 grid with the given ranges (axes: descriptor[3], descriptor[4])."""
+    best = {}
+    for r in evals(arm_dir)[:limit]:
+        if r['metrics']['blew_up'] or r['score'] <= 0:
+            continue
+        d = r['descriptor']
+        cell = tuple(min(19, max(0, int((d[a] - lo) / max(hi - lo, 1e-6) * 20))) for a, (lo, hi) in zip((3, 4), ranges))
+        best[cell] = max(best.get(cell, 0), r['score'])
+    return len(best), sum(best.values())
+
+qd_html = ''
+mdir, rdir = os.path.join(night, 'multi'), os.path.join(night, 'multi-random')
+if os.path.exists(os.path.join(mdir, 'archive.json')) and os.path.exists(os.path.join(rdir, 'evals.jsonl')):
+    ranges = json.load(open(os.path.join(mdir, 'archive.json')))['ranges']
+    n_eq = min(len(evals(mdir)), len(evals(rdir)))
+    (cm, qm), (cr, qr) = qd(mdir, ranges, n_eq), qd(rdir, ranges, n_eq)
+    qd_html = (f'<p>Search vs random control, at {n_eq} evaluations each, on the multispecies grid: MAP-Elites covers {cm} cells '
+               f'(QD-score {qm:.0f}), random covers {cr} (QD-score {qr:.0f}). QD-score is the sum over cells of the best score.</p>')
+
 rows_html = ''.join(f"<tr><td>{html.escape(s['title'])}</td><td>{s['evals']}</td><td>{s['cells']}</td><td>{s['median']:.2f}</td><td>{s['top20']:.2f}</td><td>{s['best']:.2f}</td></tr>" for s in summary)
 page = f'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Overnight Flow-Lenia search</title>
@@ -167,6 +188,7 @@ table {{ border-collapse:collapse; font-size:14px; }} td, th {{ border-bottom:1p
 </style></head><body>
 <h1>Overnight Flow-Lenia search</h1>
 <p class="k">Each arm searched its own model class at 256² for 1500 steps per candidate, on one RTX 4090. Scores are the cheap lifelike score: patchy at creature scale, concentrated, active but coherent over 20 steps, several bodies, and (multispecies) several species with turnover. They are not a judgement of taste. Each clip is a fresh rerun from (genome, seed) for {steps} steps. Load any arm in the viewer with <code>viewer --load overnight-&lt;arm&gt;</code>.</p>
+{qd_html}
 <table><tr><th>Arm</th><th>Evaluations</th><th>Archive cells</th><th>Median score</th><th>Mean of top 20</th><th>Best</th></tr>{rows_html}</table>
 {''.join(sections)}
 </body></html>'''
