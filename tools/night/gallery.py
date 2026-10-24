@@ -27,7 +27,8 @@ def bin_for(arm):
     d = os.path.join(ROOT, 'runs', 'bin')
     # The particles build has `export` and runs both substrates (the protocol
     # in each arm's run.json says which).
-    return os.path.join(d, sorted(f for f in os.listdir(d) if f.startswith('search-particles'))[-1])
+    return os.path.join(d, max((f for f in os.listdir(d) if f.startswith('search-particles')),
+                                key=lambda f: os.path.getmtime(os.path.join(d, f))))
 
 def evals(arm_dir):
     with open(os.path.join(arm_dir, 'evals.jsonl')) as f:
