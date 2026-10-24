@@ -287,7 +287,7 @@ impl Lab {
 }
 
 /// Mass-weighted histogram of P over 3 fixed projections x 5 bins (125 bins).
-fn p_bins(p: &[f32], total: &[f32], k: usize, nn: usize) -> Vec<f32> {
+pub fn p_bins(p: &[f32], total: &[f32], k: usize, nn: usize) -> Vec<f32> {
     // Fixed pseudo-random projection directions, normalised.
     let dirs: Vec<Vec<f32>> = (0..3)
         .map(|d| {
@@ -418,7 +418,7 @@ fn measure(
     }
 }
 
-fn effective(bins: &[f32]) -> f32 {
+pub fn effective(bins: &[f32]) -> f32 {
     let total: f32 = bins.iter().sum();
     if total <= 0.0 {
         return 0.0;
@@ -435,7 +435,7 @@ fn effective(bins: &[f32]) -> f32 {
 }
 
 /// Jaccard distance between bin sets holding >= 1% of mass.
-fn jaccard(a: &[f32], b: &[f32]) -> f32 {
+pub fn jaccard(a: &[f32], b: &[f32]) -> f32 {
     let ta: f32 = a.iter().sum();
     let tb: f32 = b.iter().sum();
     let (mut inter, mut union) = (0, 0);

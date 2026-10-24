@@ -341,6 +341,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("export") {
         return export(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("assay") {
+        return assay(&args[1..]);
+    }
     let dir = PathBuf::from(args.first().expect("usage: search <dir> <arm> ..."));
     let arm = match args.get(1).map(String::as_str) {
         Some("vanilla") => Arm::Vanilla,
@@ -654,4 +657,109 @@ fn write_arrays(path: &Path, arrays: &[&[f32]]) {
             out.write_all(&v.to_le_bytes()).unwrap();
         }
     }
+}
+
+/// search assay <picks.json> <outdir> [--steps 30000] [--samples 60]
+///
+/// Long-run evolution assay: re-runs each pick from its seed with mutation
+/// on for many steps, sampling a timelapse GIF and MODES-style curves over
+/// mass-weighted genome bins: effective species, turnover between samples,
+/// and novelty (bins never occupied before).
+fn assay(args: &[String]) {
+    let picks: Vec<Pick> =
+        serde_json::from_str(&std::fs::read_to_string(&args[0]).unwrap()).unwrap();
+    let out = PathBuf::from(&args[1]);
+    let steps: u32 = arg(args, "--steps", 30000);
+    let samples: u32 = arg(args, "--samples", 60);
+    std::fs::create_dir_all(&out).unwrap();
+    let mut lab = Lab::new().unwrap();
+    let mut index = Vec::new();
+    for (i, pick) in picks.iter().enumerate() {
+        let g: Genome = serde_json::from_str(
+            &std::fs::read_to_string(pick.dir.join("genomes").join(format!("{}.json", pick.hash)))
+                .unwrap(),
+        )
+        .unwrap();
+        if g.family != Family::Multi {
+            continue;
+        }
+        let proto: Protocol = serde_json::from_value(
+            serde_json::from_str::<serde_json::Value>(
+                &std::fs::read_to_string(pick.dir.join("run.json")).unwrap(),
+            )
+            .unwrap()["protocol"]
+                .clone(),
+        )
+        .unwrap();
+        let seed = u64::from_str_radix(&pick.seed, 16).unwrap();
+        let n = proto.n;
+        let nn = (n * n) as usize;
+        lab.seed(&g, n, seed, &proto).unwrap();
+        let gif_path = out.join(format!("{:02}_{}_assay.gif", i, pick.label));
+        let mut enc = image::codecs::gif::GifEncoder::new_with_speed(
+            std::fs::File::create(&gif_path).unwrap(),
+            10,
+        );
+        enc.set_repeat(image::codecs::gif::Repeat::Infinite)
+            .unwrap();
+        let mut seen = [false; 125];
+        let mut prev: Option<Vec<f32>> = None;
+        let mut curve = Vec::new();
+        let m0 = lab.sim(&g, n).unwrap().total_mass();
+        for k in 0..samples {
+            let s = lab.sim(&g, n).unwrap();
+            s.step(steps / samples);
+            let m = s.read_mass();
+            let channels = s.config().channels;
+            let mut t = vec![0f32; nn];
+            for c in 0..channels {
+                for j in 0..nn {
+                    t[j] += m[c * nn + j];
+                }
+            }
+            let bins = search::eval::p_bins(&s.read_p(), &t, s.rule().k(), nn);
+            let total: f32 = bins.iter().sum();
+            let mut new = 0;
+            for (b, &w) in bins.iter().enumerate() {
+                if w > 0.01 * total && !seen[b] {
+                    seen[b] = true;
+                    new += 1;
+                }
+            }
+            let turnover = prev
+                .as_ref()
+                .map_or(0.0, |p| search::eval::jaccard(p, &bins));
+            curve.push(serde_json::json!({
+                "step": (k + 1) * (steps / samples),
+                "species": search::eval::effective(&bins),
+                "turnover": turnover,
+                "new_bins": new,
+                "seen_bins": seen.iter().filter(|&&x| x).count(),
+                "mass": s.total_mass() / m0,
+            }));
+            prev = Some(bins);
+            let rgba = lab.render(&g, n);
+            let img = image::RgbaImage::from_raw(n, n, rgba).unwrap();
+            let small =
+                image::imageops::resize(&img, 192, 192, image::imageops::FilterType::Triangle);
+            enc.encode_frame(image::Frame::from_parts(
+                small,
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(100, 1),
+            ))
+            .unwrap();
+        }
+        drop(enc);
+        index.push(serde_json::json!({
+            "label": pick.label, "hash": pick.hash, "seed": pick.seed,
+            "gif": gif_path.file_name().unwrap().to_string_lossy(), "curve": curve,
+        }));
+        eprintln!("assayed {} ({}/{})", pick.label, i + 1, picks.len());
+    }
+    std::fs::write(
+        out.join("assay.json"),
+        serde_json::to_string_pretty(&index).unwrap(),
+    )
+    .unwrap();
 }

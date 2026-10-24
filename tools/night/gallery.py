@@ -70,6 +70,16 @@ def picks_for(arm, arm_dir):
             break
     return out_
 
+def spark(vals, label, w=200, h=28):
+    """Inline SVG sparkline with its label and last value."""
+    if not vals:
+        return ''
+    lo, hi = min(vals), max(vals)
+    span = (hi - lo) or 1
+    pts = ' '.join(f'{i * w / max(1, len(vals) - 1):.1f},{h - 2 - (v - lo) / span * (h - 4):.1f}' for i, v in enumerate(vals))
+    return (f'<div class="k">{html.escape(label)}: {vals[-1]:.2f} (min {lo:.2f}, max {hi:.2f})</div>'
+            f'<svg width="100%" viewBox="0 0 {w} {h}" preserveAspectRatio="none"><polyline points="{pts}" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>')
+
 def b64(path):
     with open(path, 'rb') as f:
         return base64.b64encode(f.read()).decode()
@@ -107,9 +117,22 @@ for arm, (title, blurb) in ARMS.items():
             knobs += ' · ' + ' · '.join(sw)
         cards.append(f'''<figure><img src="data:image/gif;base64,{b64(os.path.join(exp, item['gif']))}" alt="{html.escape(item['label'])}">
 <figcaption><b>{html.escape(item['label'])}</b> score {sc:.2f}{' · cell ' + key if key else ''}<br><span class="k">{html.escape(knobs)}</span><br><code>{h} {s:016x}</code></figcaption></figure>''')
+    assay_html = ''
+    if arm in ('multi', 'forces', 'particles') and '--no-assay' not in sys.argv:
+        apicks = os.path.join(out, f'{arm}-assay-picks.json')
+        json.dump(json.load(open(pick_json))[:opt('--assays', 4)], open(apicks, 'w'))
+        adir = os.path.join(out, arm + '-assay')
+        subprocess.run([bin_for(arm), 'assay', apicks, adir, '--steps', str(opt('--assay-steps', 30000)),
+                        '--samples', '40'], check=True)
+        acards = []
+        for it in json.load(open(os.path.join(adir, 'assay.json'))):
+            c = it['curve']
+            acards.append(f'''<figure><img src="data:image/gif;base64,{b64(os.path.join(adir, it['gif']))}" alt="{html.escape(it['label'])} timelapse">
+<figcaption><b>{html.escape(it['label'])}</b> · {c[-1]['step']} steps<br>{spark([x['species'] for x in c], 'effective species')}{spark([x['seen_bins'] for x in c], 'genome bins ever seen')}{spark([x['turnover'] for x in c], 'turnover')}</figcaption></figure>''')
+        assay_html = f'''<h3>Long-run evolution assays</h3><p class="k">Mutation on, {opt('--assay-steps', 30000)} steps. Curves are over mass-weighted genome bins: effective species, bins ever occupied (novelty), and turnover between samples.</p><div class="grid">{''.join(acards)}</div>'''
     sections.append(f'''<section><h2>{html.escape(title)}</h2><p>{html.escape(blurb)}</p>
 <p class="k">{len(rows)} evaluations · {cells} archive cells · palette <code>overnight-{arm}</code></p>
-<div class="grid">{''.join(cards)}</div></section>''')
+<div class="grid">{''.join(cards)}</div>{assay_html}</section>''')
 
 rows_html = ''.join(f"<tr><td>{html.escape(s['title'])}</td><td>{s['evals']}</td><td>{s['cells']}</td><td>{s['median']:.2f}</td><td>{s['top20']:.2f}</td><td>{s['best']:.2f}</td></tr>" for s in summary)
 page = f'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
