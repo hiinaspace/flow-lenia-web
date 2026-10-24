@@ -347,6 +347,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("census") {
         return census_cmd(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("dispstat") {
+        return dispstat(&args[1..]);
+    }
     let dir = PathBuf::from(args.first().expect("usage: search <dir> <arm> ..."));
     let arm = match args.get(1).map(String::as_str) {
         Some("vanilla") => Arm::Vanilla,
@@ -872,4 +875,51 @@ fn census_cmd(args: &[String]) {
     )
     .unwrap();
     eprintln!("{} codes from {} worlds", rows.len(), elites.len());
+}
+
+/// search dispstat <arm dir> [--top K]: largest |displacement| per elite over
+/// 50 steps after its rollout, to see how wide the transport window needs to be.
+fn dispstat(args: &[String]) {
+    let dir = PathBuf::from(&args[0]);
+    let top: usize = arg(args, "--top", 40);
+    let archive: Archive =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("archive.json")).unwrap()).unwrap();
+    let proto: Protocol = serde_json::from_value(
+        serde_json::from_str::<serde_json::Value>(
+            &std::fs::read_to_string(dir.join("run.json")).unwrap(),
+        )
+        .unwrap()["protocol"]
+            .clone(),
+    )
+    .unwrap();
+    let mut elites: Vec<(String, f32, u64)> = archive.cells.values().cloned().collect();
+    elites.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    elites.truncate(top);
+    let mut lab = Lab::new().unwrap();
+    let mut maxes = Vec::new();
+    for (hash, _, seed) in &elites {
+        let g: Genome = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("genomes").join(format!("{hash}.json"))).unwrap(),
+        )
+        .unwrap();
+        lab.rollout(&g, *seed, &proto).unwrap();
+        let s = lab.sim(&g, proto.n).unwrap();
+        let mut m = 0f32;
+        for _ in 0..5 {
+            s.step(10);
+            for d in s.read_disp() {
+                m = m.max(d[0].abs()).max(d[1].abs());
+            }
+        }
+        maxes.push(m);
+    }
+    maxes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let q = |p: f32| maxes[((maxes.len() - 1) as f32 * p) as usize];
+    println!(
+        "max |d| over {} elites: p50 {:.3} p90 {:.3} max {:.3}",
+        maxes.len(),
+        q(0.5),
+        q(0.9),
+        q(1.0)
+    );
 }
