@@ -27,15 +27,17 @@ fn main() -> eframe::Result {
     let mut args = std::env::args().skip(1).peekable();
     let mut grid = 512;
     let mut probe = None;
+    let mut load = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--size" => grid = args.next().and_then(|v| v.parse().ok()).unwrap_or(512),
+            "--load" => load = args.next(),
             "--probe" => {
                 probe = Some(Probe::parse(&mut args));
             }
             other => {
                 eprintln!(
-                    "usage: viewer [--size N] [--probe out.png [steps] [patch|scatter|meta] \
+                    "usage: viewer [--size N] [--load <palette>] [--probe out.png [steps] [patch|scatter|meta] \
                      [wall|torus] [ref|<rule seed>|multi:<rule seed>]] (got {other:?})"
                 );
                 std::process::exit(2);
@@ -52,7 +54,14 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "flow-lenia",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, grid, probe)?))),
+        Box::new(move |cc| {
+            let mut app = App::new(cc, grid, probe)?;
+            if let Some(name) = load {
+                app.load_palette(&name);
+                eprintln!("{}", app.palette_status);
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
 

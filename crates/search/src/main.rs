@@ -331,6 +331,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("replay") {
         return replay(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("export") {
+        return export(&args[1..]);
+    }
     let dir = PathBuf::from(args.first().expect("usage: search <dir> <arm> ..."));
     let arm = match args.get(1).map(String::as_str) {
         Some("vanilla") => Arm::Vanilla,
@@ -491,4 +494,151 @@ fn replay(args: &[String]) {
     let rgba = lab.render(&g, proto.n);
     image::save_buffer(out, &rgba, proto.n, proto.n, image::ColorType::Rgba8).unwrap();
     println!("{}", serde_json::to_string(&r).unwrap());
+}
+
+#[derive(Deserialize)]
+struct Pick {
+    dir: PathBuf,
+    hash: String,
+    /// Hex seed, as in thumbnail names.
+    seed: String,
+    label: String,
+}
+
+/// search export <picks.json> <outdir> <palette-name> [--steps S] [--frames F]
+///
+/// Re-runs each pick from its seed at the search's own grid size, writes a
+/// GIF and a final PNG to <outdir>, and saves every final state as a culture
+/// in the viewer's palette format (~/.local/share/flow-lenia/palettes).
+fn export(args: &[String]) {
+    let picks: Vec<Pick> =
+        serde_json::from_str(&std::fs::read_to_string(&args[0]).unwrap()).unwrap();
+    let out = PathBuf::from(&args[1]);
+    let palette = &args[2];
+    let steps: u32 = arg(args, "--steps", 3000);
+    let frames: u32 = arg(args, "--frames", 30);
+    std::fs::create_dir_all(&out).unwrap();
+    let pal_dir = palette_root().join(palette);
+    std::fs::create_dir_all(&pal_dir).unwrap();
+    let mut lab = Lab::new().unwrap();
+    let mut cultures = Vec::new();
+    let mut index = Vec::new();
+    for (i, pick) in picks.iter().enumerate() {
+        let g: Genome = serde_json::from_str(
+            &std::fs::read_to_string(pick.dir.join("genomes").join(format!("{}.json", pick.hash)))
+                .unwrap(),
+        )
+        .unwrap();
+        let proto: Protocol = serde_json::from_value(
+            serde_json::from_str::<serde_json::Value>(
+                &std::fs::read_to_string(pick.dir.join("run.json")).unwrap(),
+            )
+            .unwrap()["protocol"]
+                .clone(),
+        )
+        .unwrap();
+        let seed = u64::from_str_radix(&pick.seed, 16).unwrap();
+        let n = proto.n;
+        let render_mode = if g.family == Family::Multi {
+            sim::RenderMode::SpeciesPca
+        } else {
+            sim::RenderMode::Mass
+        };
+        lab.seed(&g, n, seed, &proto).unwrap();
+        let gif_path = out.join(format!("{:02}_{}.gif", i, pick.label));
+        let file = std::fs::File::create(&gif_path).unwrap();
+        let mut enc = image::codecs::gif::GifEncoder::new_with_speed(file, 10);
+        enc.set_repeat(image::codecs::gif::Repeat::Infinite)
+            .unwrap();
+        let side = 256.min(n);
+        for _ in 0..frames {
+            lab.sim(&g, n).unwrap().step(steps / frames);
+            let rgba = lab.render(&g, n);
+            let img = image::RgbaImage::from_raw(n, n, rgba).unwrap();
+            let small =
+                image::imageops::resize(&img, side, side, image::imageops::FilterType::Triangle);
+            enc.encode_frame(image::Frame::from_parts(
+                small,
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(120, 1),
+            ))
+            .unwrap();
+        }
+        drop(enc);
+        let rgba = lab.render(&g, n);
+        image::save_buffer(
+            out.join(format!("{:02}_{}.png", i, pick.label)),
+            &rgba,
+            n,
+            n,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+        let s = lab.sim(&g, n).unwrap();
+        let snap = s.snapshot();
+        let field: Vec<f32> = snap.field.iter().flatten().copied().collect();
+        write_arrays(
+            &pal_dir.join(format!("{i}.bin")),
+            &[
+                &snap.mass,
+                &snap.p,
+                &field,
+                &snap.sink,
+                snap.mutation_field.as_deref().unwrap_or(&[]),
+            ],
+        );
+        cultures.push(serde_json::json!({
+            "name": pick.label,
+            "n": n,
+            "steps_per_frame": 4,
+            "multispecies": g.family == Family::Multi,
+            "rule": g.rule,
+            "rule_label": format!("search {}", pick.hash),
+            "rule_seed": 0,
+            "seed": seed,
+            "config": g.config(),
+            "forces": g.forces(),
+            "mutation": g.mutation(),
+            "render_mode": render_mode,
+            "color_scale": 1.0,
+            "emitters": [],
+        }));
+        index.push(serde_json::json!({
+            "label": pick.label, "hash": pick.hash, "seed": pick.seed,
+            "dir": pick.dir, "gif": gif_path.file_name().unwrap().to_string_lossy(),
+            "genome": g,
+        }));
+        eprintln!("exported {} ({}/{})", pick.label, i + 1, picks.len());
+    }
+    std::fs::write(
+        pal_dir.join("palette.json"),
+        serde_json::to_string_pretty(&serde_json::json!({ "cultures": cultures })).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        out.join("index.json"),
+        serde_json::to_string_pretty(&index).unwrap(),
+    )
+    .unwrap();
+    eprintln!("palette written to {}", pal_dir.display());
+}
+
+/// Same location and layout as the viewer's palette module.
+fn palette_root() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("flow-lenia").join("palettes")
+}
+
+fn write_arrays(path: &Path, arrays: &[&[f32]]) {
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+    for a in arrays {
+        out.write_all(&(a.len() as u64).to_le_bytes()).unwrap();
+        for v in *a {
+            out.write_all(&v.to_le_bytes()).unwrap();
+        }
+    }
 }
