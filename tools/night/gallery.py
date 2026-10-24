@@ -10,15 +10,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 night, out = sys.argv[1], sys.argv[2]
 def opt(name, default):
     return type(default)(sys.argv[sys.argv.index(name) + 1]) if name in sys.argv else default
-per_arm = opt('--per-arm', 10)
+per_arm = opt('--per-arm', 8)
 steps = opt('--steps', 3000)
-frames = opt('--frames', 24)
+frames = opt('--frames', 16)
 os.makedirs(out, exist_ok=True)
 
 ARMS = {
     'vanilla': ('Vanilla Flow-Lenia', 'One channel, k = 10, one global rule. MAP-Elites over the rule and fill.'),
     'multi': ('Multispecies', 'Three channels, k = 15, per-cell genomes P with mutation. MAP-Elites over the rule, fill, dt, theta_A, mixing beta and mutation rate.'),
     'forces': ('Multispecies + forces', 'As multispecies, plus momentum, gravity and pull to the centre as searchable switches.'),
+    'evo': ('Stage 2: evolving worlds', 'Multispecies again, warm-started from the multispecies archive, run 4000 steps per candidate and scored for several coexisting species with sustained genome turnover (the evo objective).'),
     'particles': ('Multispecies on particles', 'As multispecies, but mass moves as genome-carrying particles that resample to cell centres every 64 steps.'),
     'multi-random': ('Random control', 'Same model class and budget as multispecies, random genomes only: what the search is measured against.'),
 }
@@ -105,7 +106,7 @@ for arm, (title, blurb) in ARMS.items():
                for i, (h, s, sc, k) in enumerate(picks)], open(pick_json, 'w'))
     exp = os.path.join(out, arm)
     subprocess.run([bin_for(arm), 'export', pick_json, exp, f'overnight-{arm}',
-                    '--steps', str(steps), '--frames', str(frames)], check=True)
+                    '--steps', str(steps), '--frames', str(frames), '--side', str(opt('--side', 192))], check=True)
     index = json.load(open(os.path.join(exp, 'index.json')))
     cards = []
     for item, (h, s, sc, key) in zip(index, picks):
@@ -119,12 +120,12 @@ for arm, (title, blurb) in ARMS.items():
         cards.append(f'''<figure><img src="data:image/gif;base64,{b64(os.path.join(exp, item['gif']))}" alt="{html.escape(item['label'])}">
 <figcaption><b>{html.escape(item['label'])}</b> score {sc:.2f}{' · cell ' + key if key else ''}<br><span class="k">{html.escape(knobs)}</span><br><code>{h} {s:016x}</code></figcaption></figure>''')
     assay_html = ''
-    if arm in ('multi', 'forces', 'particles') and '--no-assay' not in sys.argv:
+    if arm in ('multi', 'evo', 'forces', 'particles') and '--no-assay' not in sys.argv:
         apicks = os.path.join(out, f'{arm}-assay-picks.json')
         json.dump(json.load(open(pick_json))[:opt('--assays', 4)], open(apicks, 'w'))
         adir = os.path.join(out, arm + '-assay')
         subprocess.run([bin_for(arm), 'assay', apicks, adir, '--steps', str(opt('--assay-steps', 30000)),
-                        '--samples', '40'], check=True)
+                        '--samples', '30'], check=True)
         acards = []
         for it in json.load(open(os.path.join(adir, 'assay.json'))):
             c = it['curve']

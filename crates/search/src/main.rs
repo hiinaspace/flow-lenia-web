@@ -576,6 +576,7 @@ fn export(args: &[String]) {
     let palette = &args[2];
     let steps: u32 = arg(args, "--steps", 3000);
     let frames: u32 = arg(args, "--frames", 30);
+    let gif_side: u32 = arg(args, "--side", 256);
     std::fs::create_dir_all(&out).unwrap();
     let pal_dir = palette_root().join(palette);
     std::fs::create_dir_all(&pal_dir).unwrap();
@@ -609,7 +610,7 @@ fn export(args: &[String]) {
         let mut enc = image::codecs::gif::GifEncoder::new_with_speed(file, 10);
         enc.set_repeat(image::codecs::gif::Repeat::Infinite)
             .unwrap();
-        let side = 256.min(n);
+        let side = gif_side.min(n);
         for _ in 0..frames {
             lab.sim(&g, n).unwrap().step(steps / frames);
             let rgba = lab.render(&g, n);
