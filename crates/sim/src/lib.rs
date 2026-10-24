@@ -60,12 +60,76 @@ const MAX_BATCH: u32 = 64;
 pub struct Mutation {
     pub p: f32,
     pub size: u32,
+    /// Spatial rate gradient in [-1, 1]. 0 is uniform. Positive damps the
+    /// centre: a square centred at radius r (of n / 2, capped at 1) is kept
+    /// with probability 1 - g (1 - r), so the centre's rate is p (1 - g) and
+    /// the rim's p. Negative damps the rim the same way.
+    pub gradient: f32,
 }
 
 impl Default for Mutation {
     fn default() -> Self {
-        Self { p: 0.0, size: 10 }
+        Self {
+            p: 0.0,
+            size: 10,
+            gradient: 0.0,
+        }
     }
+}
+
+/// Persistent external forces, in F's units (the flow before `dt`). Vectors
+/// are (x, y) in grid cells, y down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Forces {
+    /// Uniform acceleration, e.g. (0, g) for gravity downwards.
+    pub gravity: [f32; 2],
+    /// Pull towards the grid centre (negative pushes out).
+    pub pull: f32,
+    /// Multiplier on the painted static field (`paint_field`).
+    pub field_gain: f32,
+    /// Momentum: share of last step's displacement each cell's mass keeps,
+    /// in [0, 1). 0 is plain Flow-Lenia (overdamped).
+    pub momentum: f32,
+}
+
+impl Default for Forces {
+    fn default() -> Self {
+        Self {
+            gravity: [0.0; 2],
+            pull: 0.0,
+            field_gain: 1.0,
+            momentum: 0.0,
+        }
+    }
+}
+
+/// A transient mouse force, applied on every step while set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Push {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    /// Point: towards (x, y) if positive, away if negative. Smudge: along `drag`.
+    pub strength: f32,
+    pub mode: PushMode,
+    /// Smudge direction (x, y), cells per frame.
+    pub drag: [f32; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushMode {
+    Point,
+    Smudge,
+}
+
+/// A square of state copied by `copy_region`, for `paste_region`.
+#[derive(Clone, Debug)]
+pub struct Clip {
+    pub side: usize,
+    /// Channel-major, each row-major `side * side`.
+    pub mass: Vec<f32>,
+    /// Gene-major, each row-major `side * side`.
+    pub p: Vec<f32>,
 }
 
 /// How the render pass colours the state.
@@ -94,6 +158,7 @@ struct Pipelines {
     transport_mix: wgpu::ComputePipeline,
     mutate: wgpu::ComputePipeline,
     brush: wgpu::ComputePipeline,
+    paint_field: wgpu::ComputePipeline,
     render: wgpu::ComputePipeline,
     pca_stats: wgpu::ComputePipeline,
 }
@@ -121,6 +186,10 @@ struct ModelBufs {
     disp: wgpu::Buffer,
     /// Principal axes of P for `RenderMode::SpeciesPca`, kept across frames.
     pca: wgpu::Buffer,
+    /// Painted static force per cell, (row, column).
+    field: wgpu::Buffer,
+    /// Velocity (last displacement) per channel and cell, for momentum.
+    vel: wgpu::Buffer,
 }
 
 /// Bind groups. `[m]` indexes the current mass buffer, `[q]` the current P.
@@ -131,8 +200,9 @@ struct Groups {
     transport: [[wgpu::BindGroup; 2]; 2], // [m][q]
     mutate: [wgpu::BindGroup; 2],         // [q]
     brush: [wgpu::BindGroup; 2],          // [m]
-    render: [[wgpu::BindGroup; 2]; 2],    // [m][q]
-    fft_fa: [wgpu::BindGroup; 2],         // rows, cols (forward)
+    brush_field: wgpu::BindGroup,
+    render: [[wgpu::BindGroup; 2]; 2], // [m][q]
+    fft_fa: [wgpu::BindGroup; 2],      // rows, cols (forward)
     fft_fk: [wgpu::BindGroup; 2],
     fft_z: [wgpu::BindGroup; 2], // rows, cols (inverse, cols pass scales by 1/n^2)
 }
@@ -152,6 +222,7 @@ pub struct Sim {
     fft_params: [wgpu::Buffer; 4], // rows fwd, cols fwd, rows inv, cols inv
     brush_params: wgpu::Buffer,
     render_params: wgpu::Buffer,
+    forces_params: wgpu::Buffer,
     texture: wgpu::Texture,
     texture_view: wgpu::TextureView,
     layouts: Layouts,
@@ -164,6 +235,11 @@ pub struct Sim {
     /// Steps taken in total; keys the mixing RNG.
     step_counter: u64,
     pub mutation: Mutation,
+    pub forces: Forces,
+    /// Mouse force, applied each step while `Some`.
+    pub push: Option<Push>,
+    /// Whether the velocity buffer holds this run's velocities.
+    vel_live: bool,
     /// Colormap scale: mass `1/scale` maps to full brightness.
     pub color_scale: f32,
     pub render_mode: RenderMode,
@@ -230,6 +306,7 @@ impl Sim {
         }
         let brush_params = uniform("brush_params", 32);
         let render_params = uniform("render_params", 32);
+        let forces_params = uniform("forces_params", 64);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("render"),
             size: wgpu::Extent3d {
@@ -260,6 +337,7 @@ impl Sim {
                 fft_params: &fft_params,
                 brush_params: &brush_params,
                 render_params: &render_params,
+                forces: &forces_params,
                 texture_view: &texture_view,
             },
             &bufs,
@@ -279,6 +357,7 @@ impl Sim {
             fft_params,
             brush_params,
             render_params,
+            forces_params,
             texture,
             texture_view,
             layouts,
@@ -289,6 +368,9 @@ impl Sim {
             steps: 0,
             step_counter: 0,
             mutation: Mutation::default(),
+            forces: Forces::default(),
+            push: None,
+            vel_live: false,
             color_scale: 1.0,
             render_mode: if cfg.embed {
                 RenderMode::SpeciesPca
@@ -408,6 +490,7 @@ impl Sim {
                 fft_params: &self.fft_params,
                 brush_params: &self.brush_params,
                 render_params: &self.render_params,
+                forces: &self.forces_params,
                 texture_view: &self.texture_view,
             },
             &self.bufs,
@@ -440,7 +523,7 @@ impl Sim {
                 Mixing::Proportional => 0.0,
             }
             .to_bits(),
-            0,
+            self.momentum_on() as u32,
             0,
         ];
         self.queue.write_buffer(&self.params, 0, &u32_bytes(&words));
@@ -471,7 +554,12 @@ impl Sim {
         if steps == 0 {
             return;
         }
+        if self.momentum_on() && !self.vel_live {
+            self.clear_vel();
+        }
+        self.vel_live = self.momentum_on();
         self.write_params();
+        self.write_forces();
         let mut left = steps;
         while left > 0 {
             let batch = left.min(self.steps_per_submit());
@@ -494,7 +582,7 @@ impl Sim {
             words[1] = seed;
             let mut deltas = [0f32; MAX_KERNELS];
             let m = self.mutation;
-            let mutate = self.cfg.embed && m.p > 0.0 && self.rng.next_f32() < m.p;
+            let mut mutate = self.cfg.embed && m.p > 0.0 && self.rng.next_f32() < m.p;
             let size = m.size.clamp(1, self.n);
             if mutate {
                 // Reference: loc uniform in [0, n - size) per axis, no wrap.
@@ -502,6 +590,24 @@ impl Sim {
                 words[2] = (self.rng.next_f32() * span) as u32;
                 words[3] = (self.rng.next_f32() * span) as u32;
                 words[4] = size;
+                // Thin the beams by where they land (no extra draws when uniform).
+                let g = m.gradient.clamp(-1.0, 1.0);
+                if g != 0.0 {
+                    let half = self.n as f32 / 2.0;
+                    let c = |w: u32| w as f32 + size as f32 / 2.0 - half;
+                    let r = (c(words[2]).hypot(c(words[3])) / half).min(1.0);
+                    let keep = if g > 0.0 {
+                        1.0 - g * (1.0 - r)
+                    } else {
+                        1.0 + g * r
+                    };
+                    mutate = self.rng.next_f32() < keep;
+                    if !mutate {
+                        words[2..5].fill(0);
+                    }
+                }
+            }
+            if mutate {
                 for d in deltas.iter_mut().take(k) {
                     *d = self.rng.next_normal();
                 }
@@ -562,6 +668,155 @@ impl Sim {
         }
         self.queue.submit([enc.finish()]);
         self.step_counter += steps as u64;
+    }
+
+    fn momentum_on(&self) -> bool {
+        self.forces.momentum > 0.0
+    }
+
+    fn clear_vel(&mut self) {
+        let bytes = vec![0u8; self.cfg.channels * self.cells() * 8];
+        self.queue.write_buffer(&self.bufs.vel, 0, &bytes);
+    }
+
+    /// Writes `forces` and `push` in the shader's (row, column) order.
+    fn write_forces(&self) {
+        let f = &self.forces;
+        let half = self.n as f32 / 2.0;
+        let (mode, push) = match self.push {
+            None => (
+                0,
+                Push {
+                    x: 0.0,
+                    y: 0.0,
+                    radius: 1.0,
+                    strength: 0.0,
+                    mode: PushMode::Point,
+                    drag: [0.0; 2],
+                },
+            ),
+            Some(p) => (if p.mode == PushMode::Point { 1 } else { 2 }, p),
+        };
+        let words = [
+            f.gravity[1].to_bits(),
+            f.gravity[0].to_bits(),
+            half.to_bits(),
+            half.to_bits(),
+            f.pull.to_bits(),
+            f.field_gain.to_bits(),
+            f.momentum.clamp(0.0, 0.999).to_bits(),
+            mode,
+            push.y.to_bits(),
+            push.x.to_bits(),
+            push.radius.max(0.5).to_bits(),
+            push.strength.to_bits(),
+            push.drag[1].to_bits(),
+            push.drag[0].to_bits(),
+            0,
+            0,
+        ];
+        self.queue
+            .write_buffer(&self.forces_params, 0, &u32_bytes(&words));
+    }
+
+    /// Paints the static force field along (`dx`, `dy`) with the brush's
+    /// falloff; negative `amount` fades it towards zero instead.
+    pub fn paint_field(&mut self, cx: f32, cy: f32, radius: f32, amount: f32, dir: [f32; 2]) {
+        let words = [
+            self.n,
+            self.cfg.channels as u32,
+            cx.to_bits(),
+            cy.to_bits(),
+            radius.max(0.5).to_bits(),
+            amount.to_bits(),
+            dir[0].to_bits(),
+            dir[1].to_bits(),
+        ];
+        self.queue
+            .write_buffer(&self.brush_params, 0, &u32_bytes(&words));
+        self.dispatch_one(&self.pipes.paint_field, &self.groups.brush_field);
+    }
+
+    pub fn clear_field(&mut self) {
+        let bytes = vec![0u8; self.cells() * 8];
+        self.queue.write_buffer(&self.bufs.field, 0, &bytes);
+    }
+
+    /// Painted static field as (x, y) per cell, row-major (blocking).
+    pub fn read_field(&self) -> Vec<[f32; 2]> {
+        bytes_f32(&self.read_buffer(&self.bufs.field))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| [c[1], c[0]])
+            .collect()
+    }
+
+    /// Copies the `side x side` square centred at (`cx`, `cy`), wrapping
+    /// (blocking readback).
+    pub fn copy_region(&self, cx: f32, cy: f32, side: usize) -> Clip {
+        let n = self.n as usize;
+        let side = side.clamp(1, n);
+        let (m, p) = (self.read_mass(), self.read_p());
+        let x0 = (cx - side as f32 / 2.0).round() as isize;
+        let y0 = (cy - side as f32 / 2.0).round() as isize;
+        let grab = |src: &[f32], grids: usize| {
+            let mut out = vec![0f32; grids * side * side];
+            for g in 0..grids {
+                for y in 0..side {
+                    for x in 0..side {
+                        let sy = (y0 + y as isize).rem_euclid(n as isize) as usize;
+                        let sx = (x0 + x as isize).rem_euclid(n as isize) as usize;
+                        out[(g * side + y) * side + x] = src[(g * n + sy) * n + sx];
+                    }
+                }
+            }
+            out
+        };
+        Clip {
+            side,
+            mass: grab(&m, self.cfg.channels),
+            p: grab(&p, self.rule.k()),
+        }
+    }
+
+    /// Stamps `clip` centred at (`cx`, `cy`) over the disc inscribed in its
+    /// square, wrapping: `mass` replaces the mass there, `rules` the P.
+    pub fn paste_region(&mut self, clip: &Clip, cx: f32, cy: f32, mass: bool, rules: bool) {
+        let n = self.n as usize;
+        let side = clip.side;
+        let x0 = (cx - side as f32 / 2.0).round() as isize;
+        let y0 = (cy - side as f32 / 2.0).round() as isize;
+        let r2 = (side as f32 / 2.0).powi(2);
+        let stamp = |dst: &mut [f32], src: &[f32], grids: usize| {
+            for g in 0..grids {
+                for y in 0..side {
+                    for x in 0..side {
+                        let (fx, fy) = (
+                            x as f32 + 0.5 - side as f32 / 2.0,
+                            y as f32 + 0.5 - side as f32 / 2.0,
+                        );
+                        if fx * fx + fy * fy > r2 {
+                            continue;
+                        }
+                        let dy = (y0 + y as isize).rem_euclid(n as isize) as usize;
+                        let dx = (x0 + x as isize).rem_euclid(n as isize) as usize;
+                        dst[(g * n + dy) * n + dx] = src[(g * side + y) * side + x];
+                    }
+                }
+            }
+        };
+        if mass && clip.mass.len() == self.cfg.channels * side * side {
+            let mut m = self.read_mass();
+            stamp(&mut m, &clip.mass, self.cfg.channels);
+            self.queue
+                .write_buffer(&self.bufs.mass[self.cur], 0, &f32_bytes(&m));
+        }
+        if rules && clip.p.len() == self.rule.k() * side * side {
+            let mut p = self.read_p();
+            stamp(&mut p, &clip.p, self.rule.k());
+            self.set_p(&p);
+        }
     }
 
     /// Paints mass in every channel at grid coordinates (`cx` column, `cy`
@@ -634,6 +889,7 @@ impl Sim {
         self.queue
             .write_buffer(&self.bufs.mass[self.cur], 0, &f32_bytes(data));
         self.steps = 0;
+        self.clear_vel();
     }
 
     /// Replaces P (gene-major, each row-major `n * n`).
@@ -911,6 +1167,8 @@ fn alloc_model(device: &wgpu::Device, n: u32, channels: usize, k: usize) -> Mode
         u: storage_buffer(device, "u", c * nn * 4),
         disp: storage_buffer(device, "disp", c * nn * 16),
         pca: storage_buffer(device, "pca", PCA_BYTES),
+        field: storage_buffer(device, "field", nn * 8),
+        vel: storage_buffer(device, "vel", c * nn * 8),
     }
 }
 
@@ -938,6 +1196,7 @@ struct Shared<'a> {
     fft_params: &'a [wgpu::Buffer; 4],
     brush_params: &'a wgpu::Buffer,
     render_params: &'a wgpu::Buffer,
+    forces: &'a wgpu::Buffer,
     texture_view: &'a wgpu::TextureView,
 }
 
@@ -982,8 +1241,8 @@ fn make_layouts(device: &wgpu::Device) -> Layouts {
         conv: layout("conv", &[uni, ro, rw, ro, rw, ro]),
         fft: layout("fft", &[uni, ro, rw]),
         growth: layout("growth", &[uni, ro, ro, ro, rw]),
-        flow: layout("flow", &[uni, ro, ro, rw]),
-        transport: layout("transport", &[uni, step, ro, rw, ro, rw]),
+        flow: layout("flow", &[uni, ro, ro, rw, uni, ro, ro]),
+        transport: layout("transport", &[uni, step, ro, rw, ro, rw, rw]),
         mutate: layout("mutate", &[uni, step, rw]),
         brush: layout("brush", &[uni, rw]),
         render: layout("render", &[uni, ro, ro, tex, rw]),
@@ -1058,6 +1317,9 @@ fn make_groups(device: &wgpu::Device, l: &Layouts, s: &Shared, b: &ModelBufs) ->
                     whole(&b.mass[m]),
                     whole(&b.u),
                     whole(&b.disp),
+                    whole(s.forces),
+                    whole(&b.field),
+                    whole(&b.vel),
                 ],
             )
         }),
@@ -1072,12 +1334,14 @@ fn make_groups(device: &wgpu::Device, l: &Layouts, s: &Shared, b: &ModelBufs) ->
                         whole(&b.mass[m ^ 1]),
                         whole(&b.p[q]),
                         whole(&b.p[q ^ 1]),
+                        whole(&b.vel),
                     ],
                 )
             })
         }),
         mutate: [0, 1].map(|q| bg(&l.mutate, vec![whole(s.params), step(), whole(&b.p[q])])),
         brush: [0, 1].map(|m| bg(&l.brush, vec![whole(s.brush_params), whole(&b.mass[m])])),
+        brush_field: bg(&l.brush, vec![whole(s.brush_params), whole(&b.field)]),
         render: [0, 1].map(|m| {
             [0, 1].map(|q| {
                 bg(
@@ -1155,6 +1419,7 @@ fn build_pipelines(
     };
     let mut conv = build("conv", &layouts.conv, &["load", "spectral"])?;
     let mut render = build("render", &layouts.render, &["main", "pca_stats"])?;
+    let mut brush = build("brush", &layouts.brush, &["main", "paint_field"])?;
     let mut transport = build(
         "transport",
         &layouts.transport,
@@ -1169,7 +1434,8 @@ fn build_pipelines(
         transport_mix: transport.remove(1),
         transport: transport.remove(0),
         mutate: one("mutate", &layouts.mutate)?,
-        brush: one("brush", &layouts.brush)?,
+        paint_field: brush.remove(1),
+        brush: brush.remove(0),
         pca_stats: render.remove(1),
         render: render.remove(0),
     })

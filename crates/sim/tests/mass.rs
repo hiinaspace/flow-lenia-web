@@ -67,7 +67,11 @@ fn mass_drift_10k_steps_multispecies() {
     let mut s = Sim::headless(512, None, Rule::random(7, 15), cfg).unwrap();
     s.seed_full(3);
     s.seed_p_blocks(3, 8);
-    s.mutation = Mutation { p: 0.05, size: 10 };
+    s.mutation = Mutation {
+        p: 0.05,
+        size: 10,
+        ..Default::default()
+    };
     let worst = drift("multispecies torus", s, 10_000);
     // sigma = 0.6 leaves a small systematic loss (~4e-9 per step, ~4e-5 over
     // 10k): nearly every source divides by the same constant 2 sigma = 1.2,

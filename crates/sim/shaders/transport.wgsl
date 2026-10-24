@@ -12,11 +12,14 @@
 //   evident intent): sources sending no mass keep weight exp(0), and in wall
 //   mode the window wraps for P like its np.roll does.
 // - proportional: the mass sent itself; a cell receiving nothing keeps its P.
+//
+// With momentum on, both entry points also write each destination's velocity
+// per channel: the mass-weighted mean displacement of what arrived.
 struct Params {
     n: u32, k: u32, npairs: u32, dd: i32,
     dt: f32, sigma: f32, ma: f32, border: u32, // border: 0 wall, 1 torus
     channels: u32, theta_a: f32, alpha_n: f32, embed: u32,
-    mix_proportional: u32, mix_beta: f32, _p0: u32, _p1: u32,
+    mix_proportional: u32, mix_beta: f32, momentum: u32, _p1: u32, // momentum: velocity carried (flow, transport)
 }
 
 struct Step {
@@ -31,6 +34,7 @@ struct Step {
 @group(0) @binding(3) var<storage, read_write> next: array<f32>;  // A after transport, C grids
 @group(0) @binding(4) var<storage, read> p_src: array<f32>;      // P, k grids
 @group(0) @binding(5) var<storage, read_write> p_dst: array<f32>;
+@group(0) @binding(6) var<storage, read_write> vel: array<vec2f>; // C grids, read by flow.wgsl
 
 const MAX_WINDOW: u32 = 121u; // (2 dd + 1)^2 for dd <= 5
 
@@ -42,6 +46,14 @@ fn contribution(c: u32, s: u32, di: i32, dj: i32) -> f32 {
     let dist = abs(vec2f(f32(di), f32(dj)) - src.xy);
     let ov = clamp(0.5 + p.sigma - dist, vec2f(0.0), vec2f(w));
     return src.z * ov.x * ov.y;
+}
+
+fn source_disp(c: u32, s: u32) -> vec2f {
+    return disp[c * p.n * p.n + s].xy;
+}
+
+fn store_vel(c: u32, cell: u32, mom: vec2f, mass: f32) {
+    vel[c * p.n * p.n + cell] = select(vec2f(0.0), mom / mass, mass > 0.0);
 }
 
 // Source of offset (di, dj) for destination (i, j); -1 if outside a wall.
@@ -65,14 +77,18 @@ fn transport(@builtin(global_invocation_id) g: vec3u) {
     let nn = p.n * p.n;
     for (var c = 0u; c < p.channels; c++) {
         var acc = 0.0;
+        var mom = vec2f(0.0);
         for (var di = -p.dd; di <= p.dd; di++) {
             for (var dj = -p.dd; dj <= p.dd; dj++) {
                 let s = source(i, j, di, dj, p.border == 1u);
                 if (s < 0) { continue; }
-                acc += contribution(c, u32(s), di, dj);
+                let m = contribution(c, u32(s), di, dj);
+                acc += m;
+                if (p.momentum == 1u) { mom += m * source_disp(c, u32(s)); }
             }
         }
         next[c * nn + g.y * p.n + g.x] = acc;
+        if (p.momentum == 1u) { store_vel(c, g.y * p.n + g.x, mom, acc); }
     }
 }
 
@@ -95,6 +111,7 @@ fn transport_mix(@builtin(global_invocation_id) g: vec3u) {
     let nn = p.n * p.n;
     let cell = g.y * p.n + g.x;
     var acc = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var mom = array<vec2f, 4>(vec2f(0.0), vec2f(0.0), vec2f(0.0), vec2f(0.0));
     var weight: array<f32, MAX_WINDOW>;
     var top = 0.0;
     var slot = 0u;
@@ -109,6 +126,7 @@ fn transport_mix(@builtin(global_invocation_id) g: vec3u) {
                     let m = contribution(c, u32(s_mass), di, dj);
                     acc[c] += m;
                     sent += m;
+                    if (p.momentum == 1u) { mom[c] += m * source_disp(c, u32(s_mass)); }
                 }
             }
             weight[slot] = sent;
@@ -118,6 +136,7 @@ fn transport_mix(@builtin(global_invocation_id) g: vec3u) {
     }
     for (var c = 0u; c < p.channels; c++) {
         next[c * nn + cell] = acc[c];
+        if (p.momentum == 1u) { store_vel(c, cell, mom[c], acc[c]); }
     }
     var total = 0.0;
     for (var q = 0u; q < slot; q++) {

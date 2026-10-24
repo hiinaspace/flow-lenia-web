@@ -124,7 +124,11 @@ fn beam_mutation_shifts_one_square() {
     s.seed_blank();
     s.reset_p();
     let h = s.rule().h.clone();
-    s.mutation = Mutation { p: 1.0, size: 10 };
+    s.mutation = Mutation {
+        p: 1.0,
+        size: 10,
+        ..Default::default()
+    };
     s.step(1);
     let out = s.read_p();
     let k = h.len();

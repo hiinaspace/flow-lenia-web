@@ -67,7 +67,11 @@ fn main() {
         _ => sim.seed_random_patch(41, 0.31),
     }
     if embed {
-        sim.mutation = Mutation { p: 0.05, size: 10 };
+        sim.mutation = Mutation {
+            p: 0.05,
+            size: 10,
+            ..Default::default()
+        };
         sim.render_mode = RenderMode::SpeciesPca;
     }
     match arg(7) {

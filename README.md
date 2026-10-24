@@ -30,7 +30,11 @@ Next: directed rule search.
   dt, θ_A, mixing β, mutation, seeds (patch, scatter, full map, species
   blocks), render (mass; channels as raw RGB or mixed in Oklab; species by
   PCA of P or the reference hue), live total mass, shader hot
-  reload. `--size N` picks the grid.
+  reload. `--size N` picks the grid. Tools: mass brush, push (attract /
+  repel), smudge, flow (paint a static current, shown as arrows), and clone
+  (six slots; stamp mass, rules, or both). Forces: gravity, pull to the
+  centre (a little planet), the painted field's gain, and momentum. A
+  mutation gradient calms the centre or the rim.
 - `tools/golden`: uv project that dumps reference states from
   Thomick/FlowLenia (CPU JAX, pinned to the reference's 2024 versions) into
   `crates/sim/tests/golden/`, plus each case's float64 self-divergence.
@@ -67,6 +71,10 @@ cargo run --release -p viewer -- --probe out.png 1500 full torus multi:1
 - `colour`: Oklab channel mixing (pure channel saturated, equal parts grey,
   lightness tracks mass); PCA species colouring separates species, holds
   still across frames, and stays grey for a monoculture.
+- `forces`: gravity and pull move mass the right way and conserve it;
+  momentum speeds a falling blob up and lets it coast; the painted field,
+  mouse push and smudge act locally; clone stamps copy mass and P
+  separately; a mutation gradient of 1 spares the centre.
 - `mixing`: gene values are selected, never blended; reference softmax with
   no mass is uniform over the window; beam mutation shifts one square.
 - `mass`: relative drift over 10k steps at 512² (gate 1e-4).
@@ -80,6 +88,11 @@ Regenerate goldens: `cd tools/golden && uv run python dump_golden.py --ref ~/cod
 
 ## Notes from the port
 
+- Motion runs ~1.5x the nominal displacement for small moves. With sigma
+  0.65 the reintegration box is 1.3 cells wide but each cell's overlap is
+  capped at 1, which skews moved mass forward (d = 0.1 moves the centroid
+  ~0.154). This is the reference's transport, not the forces; momentum
+  carries the nominal displacement.
 - Mass: the reference loses about 1.5e-7 relative per step. The port
   normalizes each source by the sum of its own f32 overlap weights, dividing
   per axis with FMA-corrected division (RADV's f32 division is biased).

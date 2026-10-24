@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use eframe::egui;
 use notify::Watcher;
-use sim::{Border, Config, Mixing, Mutation, RenderMode, Rule, Sim};
+use sim::{Border, Clip, Config, Mixing, Mutation, Push, PushMode, RenderMode, Rule, Sim};
 
 fn main() -> eframe::Result {
     env_logger::init();
@@ -66,6 +66,23 @@ enum Model {
     Multispecies,
 }
 
+/// What a drag on the grid does.
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    /// Left adds mass, right erases.
+    Mass,
+    /// Left attracts, right repels (a force while held).
+    Push,
+    /// Drags mass along with the pointer (a force while held).
+    Smudge,
+    /// Left paints the static force field along the stroke, right fades it.
+    Flow,
+    /// Right click copies a region into the current slot, left click stamps it.
+    Clone,
+}
+
+const CLONE_SLOTS: usize = 6;
+
 /// Mass bookkeeping for one brush stroke (pointer down to pointer up).
 struct Stroke {
     mass_before: f64,
@@ -79,6 +96,18 @@ struct App {
     steps_per_frame: u32,
     brush_radius: f32,
     brush_amount: f32,
+    tool: Tool,
+    push_strength: f32,
+    flow_strength: f32,
+    /// Pointer position last frame while held, for drag direction.
+    last_at: Option<(f32, f32)>,
+    clips: [Option<Clip>; CLONE_SLOTS],
+    clip_slot: usize,
+    clone_mass: bool,
+    clone_rules: bool,
+    show_field: bool,
+    /// Painted field readback for the overlay; `None` when stale.
+    field_view: Option<Vec<[f32; 2]>>,
     model: Model,
     seed: u64,
     seed_kind: Seed,
@@ -161,6 +190,16 @@ impl App {
             steps_per_frame: 1,
             brush_radius: 12.0,
             brush_amount: 0.05,
+            tool: Tool::Mass,
+            push_strength: 0.5,
+            flow_strength: 0.05,
+            last_at: None,
+            clips: Default::default(),
+            clip_slot: 0,
+            clone_mass: true,
+            clone_rules: true,
+            show_field: true,
+            field_view: None,
             model: Model::Vanilla,
             seed: 1,
             seed_kind: Seed::Patch,
@@ -214,6 +253,8 @@ impl App {
     /// Installs a rule and restarts from the current seed, so rules compare on
     /// the same initial condition.
     fn set_rule(&mut self, rule: Rule, label: String) {
+        // The sim may reallocate its buffers, painted field included.
+        self.field_view = None;
         let cfg = self.sim.config().clone();
         if let Err(e) = self.sim.set_model(rule, cfg) {
             self.shader_status = Err(e);
@@ -233,6 +274,8 @@ impl App {
     /// Switches between the vanilla and multispecies models, with each one's
     /// reference defaults (wiring, transport constants, seed, colouring).
     fn set_model(&mut self, model: Model) {
+        // The sim may reallocate its buffers, painted field included.
+        self.field_view = None;
         self.model = model;
         let (cfg, rule, label, seed, mutation, mode) = match model {
             Model::Vanilla => (
@@ -250,7 +293,11 @@ impl App {
                     Rule::random(self.rule_seed, 15),
                     format!("random #{}", self.rule_seed),
                     Seed::Full,
-                    Mutation { p: 0.05, size: 10 },
+                    Mutation {
+                        p: 0.05,
+                        size: 10,
+                        ..Default::default()
+                    },
                     RenderMode::SpeciesPca,
                 )
             }
@@ -352,13 +399,87 @@ impl App {
         );
         ui.separator();
 
-        ui.label("Brush: left drag adds, right drag erases");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("tool");
+            ui.radio_value(&mut self.tool, Tool::Mass, "mass");
+            ui.radio_value(&mut self.tool, Tool::Push, "push");
+            ui.radio_value(&mut self.tool, Tool::Smudge, "smudge");
+            ui.radio_value(&mut self.tool, Tool::Flow, "flow");
+            ui.radio_value(&mut self.tool, Tool::Clone, "clone");
+        });
+        ui.label(match self.tool {
+            Tool::Mass => "left drag adds mass, right drag erases",
+            Tool::Push => "hold left to attract, right to repel",
+            Tool::Smudge => "drag to push mass along with the pointer",
+            Tool::Flow => "left drag paints a static current along the stroke, right fades it",
+            Tool::Clone => "right click copies a disc into the slot, left click stamps it",
+        });
         ui.add(egui::Slider::new(&mut self.brush_radius, 1.0..=64.0).text("radius"));
-        ui.add(
-            egui::Slider::new(&mut self.brush_amount, 0.001..=1.0)
-                .logarithmic(true)
-                .text("strength"),
-        );
+        match self.tool {
+            Tool::Mass => {
+                ui.add(
+                    egui::Slider::new(&mut self.brush_amount, 0.001..=1.0)
+                        .logarithmic(true)
+                        .text("strength"),
+                );
+            }
+            Tool::Push | Tool::Smudge => {
+                ui.add(
+                    egui::Slider::new(&mut self.push_strength, 0.01..=4.0)
+                        .logarithmic(true)
+                        .text("force"),
+                );
+            }
+            Tool::Flow => {
+                ui.add(
+                    egui::Slider::new(&mut self.flow_strength, 0.001..=0.5)
+                        .logarithmic(true)
+                        .text("paint rate"),
+                );
+            }
+            Tool::Clone => {
+                ui.horizontal(|ui| {
+                    ui.label("slot");
+                    for i in 0..CLONE_SLOTS {
+                        let label = if self.clips[i].is_some() {
+                            format!("{}*", i + 1)
+                        } else {
+                            format!("{}", i + 1)
+                        };
+                        ui.selectable_value(&mut self.clip_slot, i, label);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("stamp");
+                    ui.checkbox(&mut self.clone_mass, "mass");
+                    if self.model == Model::Multispecies {
+                        ui.checkbox(&mut self.clone_rules, "rules (P)");
+                    }
+                });
+            }
+        }
+        ui.separator();
+
+        ui.label("Forces");
+        let forces = &mut self.sim.forces;
+        ui.add(egui::Slider::new(&mut forces.gravity[1], -1.0..=1.0).text("gravity down"));
+        ui.add(egui::Slider::new(&mut forces.gravity[0], -1.0..=1.0).text("gravity right"));
+        ui.add(egui::Slider::new(&mut forces.pull, -1.0..=1.0).text("pull to centre"))
+            .on_hover_text("a little planet; negative pushes outwards");
+        ui.add(egui::Slider::new(&mut forces.momentum, 0.0..=0.95).text("momentum"))
+            .on_hover_text(
+                "share of last step's motion each bit of mass keeps; 0 is plain Flow-Lenia",
+            );
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Slider::new(&mut self.sim.forces.field_gain, 0.0..=4.0).text("field gain"),
+            );
+            if ui.button("Clear field").clicked() {
+                self.sim.clear_field();
+                self.field_view = None;
+            }
+        });
+        ui.checkbox(&mut self.show_field, "show painted field");
         ui.separator();
 
         let mut model = self.model;
@@ -412,8 +533,13 @@ impl App {
             *cfg.mixing() = Mixing::Softmax(beta);
             ui.add(egui::Slider::new(&mut self.sim.mutation.p, 0.0..=0.5).text("mutation p/step"));
             ui.add(egui::Slider::new(&mut self.sim.mutation.size, 2..=64).text("mutation size"));
+            ui.add(
+                egui::Slider::new(&mut self.sim.mutation.gradient, -1.0..=1.0)
+                    .text("mutation gradient"),
+            )
+            .on_hover_text("+1: calm centre, mutations at the rim; -1: the reverse");
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("show");
             ui.radio_value(&mut self.sim.render_mode, RenderMode::Mass, "mass");
             ui.radio_value(&mut self.sim.render_mode, RenderMode::Channels, "rgb")
@@ -522,7 +648,98 @@ impl App {
                 (uv.x * n as f32, uv.y * n as f32, secondary)
             });
         if self.probe.is_none() {
-            self.paint(at, dt);
+            let pressed = ui.input(|i| i.pointer.any_pressed());
+            self.apply_tool(at, pressed, dt);
+        }
+        if self.show_field && (self.tool == Tool::Flow || self.sim.forces.field_gain > 0.0) {
+            self.draw_field(ui, resp.rect);
+        }
+    }
+
+    /// One frame of pointer input for the current tool.
+    fn apply_tool(&mut self, at: Option<(f32, f32, bool)>, pressed: bool, dt: f32) {
+        let drag = match (at, self.last_at) {
+            (Some((x, y, _)), Some((lx, ly))) => [x - lx, y - ly],
+            _ => [0.0; 2],
+        };
+        self.last_at = at.map(|(x, y, _)| (x, y));
+        let radius = self.brush_radius;
+        self.sim.push = None;
+        match self.tool {
+            Tool::Mass => self.paint(at, dt),
+            Tool::Push => {
+                self.sim.push = at.map(|(x, y, repel)| Push {
+                    x,
+                    y,
+                    radius,
+                    strength: if repel { -1.0 } else { 1.0 } * self.push_strength,
+                    mode: PushMode::Point,
+                    drag: [0.0; 2],
+                });
+            }
+            Tool::Smudge => {
+                self.sim.push = at.map(|(x, y, _)| Push {
+                    x,
+                    y,
+                    radius,
+                    strength: self.push_strength,
+                    mode: PushMode::Smudge,
+                    drag,
+                });
+            }
+            Tool::Flow => {
+                let Some((x, y, fade)) = at else { return };
+                let rate = self.flow_strength * (dt * 60.0).min(4.0);
+                let len = drag[0].hypot(drag[1]);
+                if fade {
+                    self.sim.paint_field(x, y, radius, -rate.min(1.0), [0.0; 2]);
+                } else if len > 0.0 {
+                    self.sim
+                        .paint_field(x, y, radius, rate, [drag[0] / len, drag[1] / len]);
+                } else {
+                    return;
+                }
+                self.field_view = None;
+            }
+            Tool::Clone => {
+                let Some((x, y, copy)) = at.filter(|_| pressed) else {
+                    return;
+                };
+                let side = (2.0 * radius).round() as usize;
+                if copy {
+                    self.clips[self.clip_slot] = Some(self.sim.copy_region(x, y, side));
+                } else if let Some(clip) = &self.clips[self.clip_slot] {
+                    let rules = self.clone_rules && self.model == Model::Multispecies;
+                    self.sim.paste_region(clip, x, y, self.clone_mass, rules);
+                    self.refresh_mass();
+                    self.mass_baseline = self.mass;
+                }
+            }
+        }
+    }
+
+    /// Arrows for the painted static field, sampled on a coarse grid.
+    fn draw_field(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+        let field = self.field_view.get_or_insert_with(|| self.sim.read_field());
+        let n = self.sim.n as usize;
+        let cells = 32usize;
+        let step = (n / cells).max(1);
+        let scale = rect.width() / n as f32;
+        let painter = ui.painter_at(rect);
+        let stroke = egui::Stroke::new(1.0, egui::Color32::from_white_alpha(140));
+        for cy in 0..cells {
+            for cx in 0..cells {
+                let (x, y) = (cx * step + step / 2, cy * step + step / 2);
+                let [fx, fy] = field[y * n + x];
+                let len = fx.hypot(fy);
+                if len < 1e-3 {
+                    continue;
+                }
+                let from = rect.min + egui::vec2(x as f32 + 0.5, y as f32 + 0.5) * scale;
+                // Arrow length saturates at most of a sample cell.
+                let reach = 0.8 * step as f32 * scale * (len / (len + 0.2));
+                painter.arrow(from, egui::vec2(fx, fy) / len * reach, stroke);
+            }
         }
     }
 
