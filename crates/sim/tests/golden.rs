@@ -153,7 +153,8 @@ fn trajectory(name: &str) {
     let c = Case::load(name);
     let mut s = c.sim();
     let mut done = 0;
-    for t in [1u32, 2, 10, 50, 100, 200] {
+    let save_steps: Vec<u32> = serde_json::from_value(c.m["save_steps"].clone()).unwrap();
+    for t in save_steps {
         s.step(t - done);
         done = t;
         let want = c.array(&format!("A{t}"));
@@ -164,9 +165,14 @@ fn trajectory(name: &str) {
         println!(
             "{name} A{t}: max abs {abs:.2e}, rel {rel:.2e}; mass ours {got_mass:.6} ref {want_mass:.6}"
         );
-        // Small float differences grow through the nonlinear dynamics; this
-        // bound catches a wrong algorithm, not last-bit agreement.
-        let bound = if t <= 10 { 1e-3 } else { 5e-2 };
+        // Float differences grow through the nonlinear dynamics: an f64 rerun
+        // of the reference diverges from its own f32 run by about as much
+        // (5e-4 at step 50, 3e-2 at 100). Tight early, loose once chaotic.
+        let bound = match t {
+            0..=20 => 1e-3,
+            21..=50 => 5e-3,
+            _ => 5e-2,
+        };
         assert!(rel < bound, "{name} A{t}: rel {rel:e} >= {bound:e}");
     }
 }
@@ -179,4 +185,28 @@ fn trajectory_matches_reference_wall() {
 #[test]
 fn trajectory_matches_reference_torus() {
     trajectory("torus_s1111");
+}
+
+// Border coverage: whole-grid fields put mass on every edge cell (and A ~ 1
+// for the crowding term); corner blobs straddle both edges, exercising the
+// wall clamp and the torus wrap. Odd k = 7 exercises the unpaired FFT slot.
+
+#[test]
+fn trajectory_wall_full() {
+    trajectory("wall_full_s5");
+}
+
+#[test]
+fn trajectory_torus_full() {
+    trajectory("torus_full_s5");
+}
+
+#[test]
+fn trajectory_wall_corner() {
+    trajectory("wall_corner_s5");
+}
+
+#[test]
+fn trajectory_torus_corner() {
+    trajectory("torus_corner_s5");
 }

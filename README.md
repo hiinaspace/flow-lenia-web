@@ -46,7 +46,8 @@ cargo run --release -p viewer -- --probe out.png 1500 scatter torus
 ```
 
 - `golden`: kernels, step-1 intermediates and states to step 200 against the
-  reference, wall and torus.
+  reference, wall and torus; plus whole-grid and corner-straddling cases
+  (odd k = 7) that exercise the wall clamp and torus wrap.
 - `mass`: relative mass drift over 10k steps at 512² (gate 1e-4; measured
   about 5e-6).
 - `snapshot`: headless run to PNG. `--probe` drives the real window through a

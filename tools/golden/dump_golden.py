@@ -17,7 +17,8 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
 OUT = REPO / "crates" / "sim" / "tests" / "golden"
-SAVE_STEPS = [1, 2, 10, 50, 100, 200]
+CENTRE_STEPS = [1, 2, 10, 50, 100, 200]
+EDGE_STEPS = [1, 2, 5, 20, 50]
 
 
 def import_reference(ref: Path):
@@ -48,17 +49,35 @@ def write(d: Path, name: str, arr) -> dict:
     return {"file": f"{name}.f32", "shape": list(a.shape)}
 
 
-def dump_case(ref_mods, case: str, seed: int, border: str, size: int, k: int) -> None:
+def dump_case(
+    ref_mods,
+    case: str,
+    seed: int,
+    border: str,
+    size: int,
+    k: int,
+    init: str = "patch",
+    save_steps: list[int] = CENTRE_STEPS,
+) -> None:
+    """init: "patch" (example_fl.py's centred square), "full" (whole grid
+    uniform, so edge cells carry mass and A ~ 1 occurs), or "corner" (a blob
+    centred on (0, 0) that straddles both edges)."""
     jnp, jr, fv, conn_from_matrix, get_kernels, growth, sobel = ref_mods
     c0, c1 = conn_from_matrix(np.array([[k]]))
     cfg = fv.Config(X=size, Y=size, C=1, k=k, c0=c0, c1=c1, border=border)
     fl = fv.FlowLenia(cfg, key=jr.key(seed))
 
-    # Same initial condition recipe as examples/example_fl.py, scaled to size.
     _, key_a = jr.split(jr.key(seed))
     lo, hi = size * 44 // 128, size * 84 // 128
     s = fl.initialize()
-    a0 = s.A.at[lo:hi, lo:hi, :].set(jr.uniform(key_a, (hi - lo, hi - lo, 1)))
+    if init == "patch":
+        # Same recipe as examples/example_fl.py, scaled to size.
+        a0 = s.A.at[lo:hi, lo:hi, :].set(jr.uniform(key_a, (hi - lo, hi - lo, 1)))
+    elif init == "full":
+        a0 = jr.uniform(key_a, (size, size, 1))
+    else:
+        blob = s.A.at[:40, :40, :].set(jr.uniform(key_a, (40, 40, 1), minval=0.5, maxval=1.0))
+        a0 = jnp.roll(blob, (-20, -20), axis=(0, 1))
     s = s.replace(A=a0)
 
     d = OUT / case
@@ -81,12 +100,12 @@ def dump_case(ref_mods, case: str, seed: int, border: str, size: int, k: int) ->
     kernels = get_kernels(size, size, k, params)  # real-space, centered, normalized
     arrays["kernels"] = write(d, "kernels", kernels)  # [X, Y, k]
 
-    _, states = fl.rollout(s, steps=max(SAVE_STEPS) + 1)
-    for t in SAVE_STEPS:
+    _, states = fl.rollout(s, steps=max(save_steps) + 1)
+    for t in save_steps:
         # rollout's scan emits the state *before* each step: states.A[t] is after t steps.
         arrays[f"A{t}"] = write(d, f"A{t}", states.A[t][:, :, 0])
 
-    mass = {str(t): float(np.asarray(states.A[t], dtype=np.float64).sum()) for t in SAVE_STEPS}
+    mass = {str(t): float(np.asarray(states.A[t], dtype=np.float64).sum()) for t in save_steps}
     manifest = {
         "case": case,
         "seed": seed,
@@ -94,6 +113,8 @@ def dump_case(ref_mods, case: str, seed: int, border: str, size: int, k: int) ->
         "C": 1,
         "k": k,
         "border": border,
+        "init": init,
+        "save_steps": save_steps,
         "dt": cfg.dt,
         "sigma": cfg.sigma,
         "dd": cfg.dd,
@@ -121,6 +142,19 @@ def main() -> None:
     mods = import_reference(args.ref)
     dump_case(mods, "wall_s1111", seed=1111, border="wall", size=128, k=10)
     dump_case(mods, "torus_s1111", seed=1111, border="torus", size=128, k=10)
+    # Border coverage (wall clamp, torus wrap) and odd k, from the M1 check.
+    for border in ("wall", "torus"):
+        for init in ("full", "corner"):
+            dump_case(
+                mods,
+                f"{border}_{init}_s5",
+                seed=5,
+                border=border,
+                size=128,
+                k=7,
+                init=init,
+                save_steps=EDGE_STEPS,
+            )
 
 
 if __name__ == "__main__":
