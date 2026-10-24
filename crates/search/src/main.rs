@@ -201,7 +201,14 @@ impl Run {
     /// sim still holds that rollout's final state, so it's thumbnailed now;
     /// otherwise it's re-run first.
     fn offer(&mut self, key: String, hash: &str, score: f32, seed: u64, g: Option<&Genome>) {
-        let better = self.archive.cells.get(&key).is_none_or(|c| score > c.1);
+        // Ties win half the time: neutral drift keeps a saturated cell
+        // exploring instead of freezing on its first occupant.
+        let coin = self.next_f32() < 0.5;
+        let better = self
+            .archive
+            .cells
+            .get(&key)
+            .is_none_or(|c| score > c.1 || (score == c.1 && coin));
         if !better || score <= 0.0 {
             return;
         }
