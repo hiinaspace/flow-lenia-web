@@ -153,3 +153,41 @@ fn beam_mutation_shifts_one_square() {
         }
     }
 }
+
+/// With mutation and stochastic mixing on, the trajectory depends only on
+/// the reseed key and the step count: not on how steps are chunked into
+/// submissions, nor on what the Sim ran before.
+#[test]
+fn episodes_are_reproducible() {
+    let run = |s: &mut Sim, chunks: &[u32]| {
+        s.reseed(77);
+        s.seed_full(5);
+        s.seed_p_blocks(5, 4);
+        s.mutation = Mutation {
+            p: 0.5,
+            size: 8,
+            ..Default::default()
+        };
+        for &c in chunks {
+            s.step(c);
+        }
+        (s.read_mass(), s.read_p())
+    };
+    let mut s = sim_with(Mixing::Softmax(1.0));
+    let a = run(&mut s, &[60]);
+    let b = run(&mut s, &[1, 7, 13, 39]);
+    assert!(a == b, "chunking changed the trajectory");
+    // Something else in between, then the same episode again.
+    s.reseed(3);
+    s.seed_full(9);
+    s.step(25);
+    let c = run(&mut s, &[30, 30]);
+    assert!(a == c, "a previous episode leaked into this one");
+    let mut fresh = sim_with(Mixing::Softmax(1.0));
+    assert!(a == run(&mut fresh, &[60]), "fresh sim differs");
+    s.reseed(78);
+    s.seed_full(5);
+    s.seed_p_blocks(5, 4);
+    s.step(60);
+    assert!(s.read_p() != a.1, "different keys should differ");
+}

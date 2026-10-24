@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 pub use rule::{Border, Config, Mixing, Rule};
 use serde::{Deserialize, Serialize};
+pub use wgpu;
 
 pub const SHADER_NAMES: [&str; 9] = [
     "conv",
@@ -265,10 +266,15 @@ pub struct Sim {
     pub steps: u64,
     /// Steps taken in total; keys the mixing RNG.
     step_counter: u64,
+    /// Episode key for the mixing RNG (set by `reseed`).
+    mix_key: u32,
     pub mutation: Mutation,
     pub forces: Forces,
     /// Mouse force, applied each step while `Some`.
     pub push: Option<Push>,
+    /// Steps per queue submission; `None` uses the cost heuristic (tuned so
+    /// an iGPU driving a desktop never sees a long submission).
+    pub steps_per_submission: Option<u32>,
     /// Whether the velocity buffer holds this run's velocities.
     vel_live: bool,
     /// Whether any sink has been painted since the last clear.
@@ -406,9 +412,11 @@ impl Sim {
             rng: SplitMix64(0x5eed),
             steps: 0,
             step_counter: 0,
+            mix_key: (0x5eed_u64.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32,
             mutation: Mutation::default(),
             forces: Forces::default(),
             push: None,
+            steps_per_submission: None,
             vel_live: false,
             sinks_live: false,
             mutation_field: None,
@@ -591,6 +599,9 @@ impl Sim {
     /// Cost units per cell: k + 4 per channel (+12 for mixing), calibrated so
     /// C = 1, k = 10 at 512^2 runs 8 steps (~25 ms on a Radeon 780M).
     fn steps_per_submit(&self) -> u32 {
+        if let Some(s) = self.steps_per_submission {
+            return s.clamp(1, MAX_BATCH);
+        }
         let per_cell = self.rule.k() + 4 * self.cfg.channels + if self.cfg.embed { 12 } else { 0 };
         let cost = (self.n as u64 * self.n as u64) * per_cell as u64;
         ((30_000_000 / cost.max(1)) as u32).clamp(1, MAX_BATCH)
@@ -622,7 +633,9 @@ impl Sim {
         let mut bytes = vec![0u8; (batch as u64 * STEP_STRIDE) as usize];
         let mut events = Vec::with_capacity(batch as usize);
         let k = self.rule.k();
-        let seed = (self.rng.0 >> 32) as u32;
+        // Mixing randomness is keyed by (episode key, step index) only, so how
+        // steps are split into submissions can't change the trajectory.
+        let seed = self.mix_key;
         for b in 0..batch {
             let mut words = [0u32; 8];
             words[0] = (self.step_counter + b as u64) as u32;
@@ -727,6 +740,14 @@ impl Sim {
         }
         self.queue.submit([enc.finish()]);
         self.step_counter += steps as u64;
+    }
+
+    /// Reseeds the sim's own RNG (mutation beams and gene sampling), so
+    /// replicate worlds differ in more than their initial state.
+    pub fn reseed(&mut self, seed: u64) {
+        self.rng = SplitMix64(seed ^ 0x5eed);
+        self.mix_key = (self.rng.next_u64() >> 32) as u32;
+        self.step_counter = 0;
     }
 
     fn momentum_on(&self) -> bool {
