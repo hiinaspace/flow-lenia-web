@@ -57,3 +57,14 @@ fn long_lived_particles_conserve_mass() {
     assert!(((m1 - m0) / m0).abs() < 1e-5, "mass {m0} -> {m1}");
     assert!(s.read_p().iter().all(|v| v.is_finite()));
 }
+
+/// Particle buffers only exist once particle transport is on, so a
+/// 1024^2 multispecies grid fits the default 128 MB binding limit.
+#[test]
+fn big_grid_without_particles_fits_default_limits() {
+    let cfg = Config::multispecies(&Config::large_map_matrix());
+    let mut s = Sim::headless(1024, None, Rule::random(7, 15), cfg).unwrap();
+    s.seed_full(1);
+    s.step(1);
+    assert!(s.total_mass().is_finite());
+}

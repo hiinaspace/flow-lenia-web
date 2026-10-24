@@ -630,10 +630,31 @@ impl Sim {
         ((30_000_000 / cost.max(1)) as u32).clamp(1, MAX_BATCH)
     }
 
+    /// Sizes the particle buffers for the current model, once particle
+    /// transport is on.
+    fn ensure_particle_bufs(&mut self) {
+        let (c, k, nn) = (
+            self.cfg.channels as u64,
+            self.rule.k() as u64,
+            self.cells() as u64,
+        );
+        if self.bufs.parts.size() >= c * nn * 16 {
+            return;
+        }
+        self.bufs.parts = storage_buffer(&self.device, "parts", c * nn * 16);
+        self.bufs.genes = storage_buffer(&self.device, "genes", c * nn * k * 4);
+        self.bufs.acc = storage_buffer(&self.device, "acc", (c + k + 1) * nn * 4);
+        self.parts_dirty = true;
+        self.regroup();
+    }
+
     /// Advances `steps` steps, split into short submissions.
     pub fn step(&mut self, steps: u32) {
         if steps == 0 {
             return;
+        }
+        if self.particles.is_some() {
+            self.ensure_particle_bufs();
         }
         if self.momentum_on() && !self.vel_live {
             self.clear_vel();
@@ -1519,9 +1540,12 @@ fn alloc_model(device: &wgpu::Device, n: u32, channels: usize, k: usize) -> Mode
         field: storage_buffer(device, "field", nn * 8),
         vel: storage_buffer(device, "vel", c * nn * 8),
         sink: storage_buffer(device, "sink", c * nn * 4),
-        parts: storage_buffer(device, "parts", c * nn * 16),
-        genes: storage_buffer(device, "genes", c * nn * k * 4),
-        acc: storage_buffer(device, "acc", (c + k + 1) * nn * 4),
+        // Allocated on first use of particle transport (`ensure_particle_bufs`):
+        // at 1024^2 multispecies the genomes alone exceed the default
+        // 128 MB binding limit.
+        parts: storage_buffer(device, "parts", 16),
+        genes: storage_buffer(device, "genes", 16),
+        acc: storage_buffer(device, "acc", 16),
     }
 }
 
