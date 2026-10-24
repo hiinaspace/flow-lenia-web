@@ -18,6 +18,10 @@ pub struct Protocol {
     pub checkpoints: u32,
     /// Species blocks per side for multispecies seeds.
     pub blocks: u32,
+    /// Substrate: `Some(k)` moves mass as genome-carrying particles that
+    /// resample every k steps; `None` is grid transport.
+    #[serde(default)]
+    pub particles: Option<u32>,
 }
 
 impl Default for Protocol {
@@ -27,6 +31,7 @@ impl Default for Protocol {
             steps: 2000,
             checkpoints: 8,
             blocks: 4,
+            particles: None,
         }
     }
 }
@@ -160,6 +165,7 @@ impl Lab {
     ) -> Result<&mut Sim, String> {
         let s = self.sim_for(g, n)?;
         s.reseed(seed);
+        s.particles = proto.particles;
         s.steps_per_submission = Some(64);
         if g.fill >= 0.999 {
             s.seed_full(seed);

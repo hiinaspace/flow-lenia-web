@@ -349,6 +349,11 @@ fn main() {
         steps: arg(&args, "--steps", 1500),
         checkpoints: 6,
         blocks: 4,
+        particles: args
+            .iter()
+            .position(|a| a == "--particles")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|v| v.parse().ok()),
     };
     let disk_cap = (arg::<f32>(&args, "--disk-gb", 3.0) * 1e9) as u64;
     for sub in ["genomes", "thumbs"] {

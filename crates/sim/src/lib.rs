@@ -13,7 +13,7 @@ pub use rule::{Border, Config, Mixing, Rule};
 use serde::{Deserialize, Serialize};
 pub use wgpu;
 
-pub const SHADER_NAMES: [&str; 9] = [
+pub const SHADER_NAMES: [&str; 10] = [
     "conv",
     "fft",
     "growth",
@@ -23,9 +23,10 @@ pub const SHADER_NAMES: [&str; 9] = [
     "brush",
     "render",
     "stamp",
+    "particles",
 ];
 
-const EMBEDDED: [(&str, &str); 9] = [
+const EMBEDDED: [(&str, &str); 10] = [
     ("conv", include_str!("../shaders/conv.wgsl")),
     ("fft", include_str!("../shaders/fft.wgsl")),
     ("growth", include_str!("../shaders/growth.wgsl")),
@@ -35,6 +36,7 @@ const EMBEDDED: [(&str, &str); 9] = [
     ("brush", include_str!("../shaders/brush.wgsl")),
     ("render", include_str!("../shaders/render.wgsl")),
     ("stamp", include_str!("../shaders/stamp.wgsl")),
+    ("particles", include_str!("../shaders/particles.wgsl")),
 ];
 
 /// Directory holding the source shaders in this checkout.
@@ -187,6 +189,11 @@ struct Pipelines {
     paint_sink: wgpu::ComputePipeline,
     stamp: wgpu::ComputePipeline,
     render: wgpu::ComputePipeline,
+    part_resample: wgpu::ComputePipeline,
+    part_advect: wgpu::ComputePipeline,
+    part_mutate: wgpu::ComputePipeline,
+    part_deposit: wgpu::ComputePipeline,
+    part_finalize: wgpu::ComputePipeline,
     pca_stats: wgpu::ComputePipeline,
 }
 
@@ -200,6 +207,7 @@ struct Layouts {
     brush: wgpu::BindGroupLayout,
     render: wgpu::BindGroupLayout,
     stamp: wgpu::BindGroupLayout,
+    particles: wgpu::BindGroupLayout,
 }
 
 /// Buffers whose size depends on the model (channels, kernels).
@@ -220,6 +228,11 @@ struct ModelBufs {
     vel: wgpu::Buffer,
     /// Mass removed per step, per channel and cell.
     sink: wgpu::Buffer,
+    /// Particle backend: (pos, mass) per (channel, cell) slot, each slot's
+    /// genome, and the fixed-point deposit sums.
+    parts: wgpu::Buffer,
+    genes: wgpu::Buffer,
+    acc: wgpu::Buffer,
 }
 
 /// Bind groups. `[m]` indexes the current mass buffer, `[q]` the current P.
@@ -232,8 +245,9 @@ struct Groups {
     brush: [wgpu::BindGroup; 2],          // [m]
     brush_field: wgpu::BindGroup,
     brush_sink: wgpu::BindGroup,
-    render: [[wgpu::BindGroup; 2]; 2], // [m][q]
-    fft_fa: [wgpu::BindGroup; 2],      // rows, cols (forward)
+    render: [[wgpu::BindGroup; 2]; 2],    // [m][q]
+    particles: [[wgpu::BindGroup; 2]; 2], // [m][q]
+    fft_fa: [wgpu::BindGroup; 2],         // rows, cols (forward)
     fft_fk: [wgpu::BindGroup; 2],
     fft_z: [wgpu::BindGroup; 2], // rows, cols (inverse, cols pass scales by 1/n^2)
 }
@@ -272,6 +286,13 @@ pub struct Sim {
     pub forces: Forces,
     /// Mouse force, applied each step while `Some`.
     pub push: Option<Push>,
+    /// Particle transport: `Some(k)` moves mass as particles that keep their
+    /// own genome, snapping back to cell centres every k steps (k = 1 is grid
+    /// Flow-Lenia's mass dynamics). `None` is grid gather transport.
+    pub particles: Option<u32>,
+    /// The grid changed outside a step (seed, brush, stamp): particles must
+    /// resample before moving again.
+    parts_dirty: bool,
     /// Steps per queue submission; `None` uses the cost heuristic (tuned so
     /// an iGPU driving a desktop never sees a long submission).
     pub steps_per_submission: Option<u32>,
@@ -417,6 +438,8 @@ impl Sim {
             forces: Forces::default(),
             push: None,
             steps_per_submission: None,
+            particles: None,
+            parts_dirty: true,
             vel_live: false,
             sinks_live: false,
             mutation_field: None,
@@ -640,6 +663,10 @@ impl Sim {
             let mut words = [0u32; 8];
             words[0] = (self.step_counter + b as u64) as u32;
             words[1] = seed;
+            if let Some(every) = self.particles {
+                let due = (self.step_counter + b as u64).is_multiple_of(every.max(1) as u64);
+                words[5] = (due || (b == 0 && self.parts_dirty)) as u32;
+            }
             let mut deltas = [0f32; MAX_KERNELS];
             let m = self.mutation;
             // A painted rate field draws candidates at its peak rate, then
@@ -719,6 +746,24 @@ impl Sim {
                 pass.set_pipeline(&self.pipes.flow);
                 pass.set_bind_group(0, &self.groups.flow[m], &[]);
                 pass.dispatch_workgroups(gx, gy, 1);
+                if self.particles.is_some() {
+                    let slots = (channels * self.n * self.n).div_ceil(64);
+                    pass.set_bind_group(0, &self.groups.particles[m][q], &dynamic);
+                    for pipe in [&self.pipes.part_resample, &self.pipes.part_advect] {
+                        pass.set_pipeline(pipe);
+                        pass.dispatch_workgroups(slots, 1, 1);
+                    }
+                    if event.is_some() {
+                        pass.set_pipeline(&self.pipes.part_mutate);
+                        pass.dispatch_workgroups(slots, 1, 1);
+                    }
+                    pass.set_pipeline(&self.pipes.part_deposit);
+                    pass.dispatch_workgroups(slots, 1, 1);
+                    pass.set_pipeline(&self.pipes.part_finalize);
+                    pass.dispatch_workgroups(gx, gy, 1);
+                    self.cur ^= 1;
+                    continue;
+                }
                 pass.set_pipeline(if embed {
                     &self.pipes.transport_mix
                 } else {
@@ -740,6 +785,7 @@ impl Sim {
         }
         self.queue.submit([enc.finish()]);
         self.step_counter += steps as u64;
+        self.parts_dirty = false;
     }
 
     /// Reseeds the sim's own RNG (mutation beams and gene sampling), so
@@ -869,6 +915,7 @@ impl Sim {
     /// the clip lacks (another model's channel or gene count) are skipped;
     /// returns whether anything was written.
     pub fn paste_region(&mut self, clip: &Clip, cx: f32, cy: f32, mass: bool, rules: bool) -> bool {
+        self.parts_dirty = true;
         let side = clip.side;
         let ss = side * side;
         let mass = mass && clip.mass.len() == self.cfg.channels * ss;
@@ -1121,6 +1168,7 @@ impl Sim {
     /// Paints mass in every channel at grid coordinates (`cx` column, `cy`
     /// row); negative `amount` erases.
     pub fn brush(&mut self, cx: f32, cy: f32, radius: f32, amount: f32) {
+        self.parts_dirty = true;
         let words = [
             self.n,
             self.cfg.channels as u32,
@@ -1184,6 +1232,7 @@ impl Sim {
 
     /// Replaces the state with `data` (channel-major, each row-major `n * n`).
     pub fn set_mass(&mut self, data: &[f32]) {
+        self.parts_dirty = true;
         assert_eq!(data.len(), self.cfg.channels * self.cells());
         self.queue
             .write_buffer(&self.bufs.mass[self.cur], 0, &f32_bytes(data));
@@ -1193,6 +1242,7 @@ impl Sim {
 
     /// Replaces P (gene-major, each row-major `n * n`).
     pub fn set_p(&mut self, data: &[f32]) {
+        self.parts_dirty = true;
         assert_eq!(data.len(), self.rule.k() * self.cells());
         self.queue
             .write_buffer(&self.bufs.p[self.pcur], 0, &f32_bytes(data));
@@ -1469,6 +1519,9 @@ fn alloc_model(device: &wgpu::Device, n: u32, channels: usize, k: usize) -> Mode
         field: storage_buffer(device, "field", nn * 8),
         vel: storage_buffer(device, "vel", c * nn * 8),
         sink: storage_buffer(device, "sink", c * nn * 4),
+        parts: storage_buffer(device, "parts", c * nn * 16),
+        genes: storage_buffer(device, "genes", c * nn * k * 4),
+        acc: storage_buffer(device, "acc", (c + k + 1) * nn * 4),
     }
 }
 
@@ -1547,6 +1600,7 @@ fn make_layouts(device: &wgpu::Device) -> Layouts {
         brush: layout("brush", &[uni, rw]),
         render: layout("render", &[uni, ro, ro, tex, rw]),
         stamp: layout("stamp", &[uni, ro, rw, rw]),
+        particles: layout("particles", &[uni, step, ro, ro, rw, rw, rw, rw, rw]),
     }
 }
 
@@ -1659,6 +1713,24 @@ fn make_groups(device: &wgpu::Device, l: &Layouts, s: &Shared, b: &ModelBufs) ->
                 )
             })
         }),
+        particles: [0, 1].map(|m| {
+            [0, 1].map(|q| {
+                bg(
+                    &l.particles,
+                    vec![
+                        whole(s.params),
+                        step(),
+                        whole(&b.disp),
+                        whole(&b.mass[m]),
+                        whole(&b.mass[m ^ 1]),
+                        whole(&b.p[q]),
+                        whole(&b.parts),
+                        whole(&b.genes),
+                        whole(&b.acc),
+                    ],
+                )
+            })
+        }),
         fft_fa: fft([0, 1], &b.fa),
         fft_fk: fft([0, 1], &b.fk),
         fft_z: fft([2, 3], &b.z),
@@ -1727,6 +1799,11 @@ fn build_pipelines(
         &layouts.brush,
         &["main", "paint_field", "paint_sink"],
     )?;
+    let mut parts = build(
+        "particles",
+        &layouts.particles,
+        &["resample", "advect", "mutate", "deposit", "finalize"],
+    )?;
     let mut transport = build(
         "transport",
         &layouts.transport,
@@ -1745,6 +1822,11 @@ fn build_pipelines(
         paint_field: brush.remove(1),
         brush: brush.remove(0),
         stamp: one("stamp", &layouts.stamp)?,
+        part_finalize: parts.remove(4),
+        part_deposit: parts.remove(3),
+        part_mutate: parts.remove(2),
+        part_advect: parts.remove(1),
+        part_resample: parts.remove(0),
         pca_stats: render.remove(1),
         render: render.remove(0),
     })
