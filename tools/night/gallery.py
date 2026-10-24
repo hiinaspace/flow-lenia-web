@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Morning gallery: pick diverse elites per arm, export GIFs and palettes,
+and write a self-contained HTML page (GIFs inlined as data URIs).
+
+gallery.py <night dir> <out dir> [--per-arm 10] [--steps 3000] [--frames 24]
+"""
+import base64, json, os, subprocess, sys, html, statistics
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+night, out = sys.argv[1], sys.argv[2]
+def opt(name, default):
+    return type(default)(sys.argv[sys.argv.index(name) + 1]) if name in sys.argv else default
+per_arm = opt('--per-arm', 10)
+steps = opt('--steps', 3000)
+frames = opt('--frames', 24)
+os.makedirs(out, exist_ok=True)
+
+ARMS = {
+    'vanilla': ('Vanilla Flow-Lenia', 'One channel, k = 10, one global rule. MAP-Elites over the rule and fill.'),
+    'multi': ('Multispecies', 'Three channels, k = 15, per-cell genomes P with mutation. MAP-Elites over the rule, fill, dt, theta_A, mixing beta and mutation rate.'),
+    'forces': ('Multispecies + forces', 'As multispecies, plus momentum, gravity and pull to the centre as searchable switches.'),
+    'particles': ('Multispecies on particles', 'As multispecies, but mass moves as genome-carrying particles that resample to cell centres every 64 steps.'),
+    'multi-random': ('Random control', 'Same model class and budget as multispecies, random genomes only: what the search is measured against.'),
+}
+
+def bin_for(arm):
+    d = os.path.join(ROOT, 'runs', 'bin')
+    # The particles build has `export` and runs both substrates (the protocol
+    # in each arm's run.json says which).
+    return os.path.join(d, sorted(f for f in os.listdir(d) if f.startswith('search-particles'))[-1])
+
+def evals(arm_dir):
+    with open(os.path.join(arm_dir, 'evals.jsonl')) as f:
+        return [json.loads(l) for l in f if l.strip()]
+
+def picks_for(arm, arm_dir):
+    if arm == 'multi-random':
+        rows = [r for r in evals(arm_dir) if not r['metrics']['blew_up']]
+        rows.sort(key=lambda r: -r['score'])
+        seen, out_ = set(), []
+        for r in rows:
+            if r['hash'] in seen:
+                continue
+            seen.add(r['hash'])
+            out_.append((r['hash'], r['seed'], r['score'], None))
+            if len(out_) >= per_arm:
+                break
+        return out_
+    if '--fm' in sys.argv:
+        # Visually diverse picks: farthest-point sampling in DINOv2 space.
+        fm = os.path.join(ROOT, 'tools', 'fm')
+        env = dict(os.environ, LD_LIBRARY_PATH='/run/opengl-driver/lib')
+        r = subprocess.run(['uv', 'run', 'python', 'embed.py', os.path.abspath(arm_dir), str(per_arm)],
+                           cwd=fm, env=env, capture_output=True, text=True)
+        if r.returncode == 0:
+            return [(p['hash'], p['seed'], p['score'], p['cell']) for p in json.loads(r.stdout)]
+        print('fm picks failed, falling back:', r.stderr[-500:], file=sys.stderr)
+    a = json.load(open(os.path.join(arm_dir, 'archive.json')))
+    cells = sorted(a['cells'].items(), key=lambda kv: -kv[1][1])
+    # Diversity: at most one pick per 5x5 block of the 20x20 grid, best first.
+    blocks, out_ = set(), []
+    for key, (h, score, seed) in cells:
+        x, y = map(int, key.split(','))
+        b = (x // 5, y // 5)
+        if b in blocks:
+            continue
+        blocks.add(b)
+        out_.append((h, seed, score, key))
+        if len(out_) >= per_arm:
+            break
+    return out_
+
+def b64(path):
+    with open(path, 'rb') as f:
+        return base64.b64encode(f.read()).decode()
+
+sections, summary = [], []
+for arm, (title, blurb) in ARMS.items():
+    arm_dir = os.path.join(night, arm)
+    if not os.path.exists(os.path.join(arm_dir, 'evals.jsonl')):
+        continue
+    rows = evals(arm_dir)
+    scores = [r['score'] for r in rows]
+    cells = 0
+    if os.path.exists(os.path.join(arm_dir, 'archive.json')):
+        cells = len(json.load(open(os.path.join(arm_dir, 'archive.json')))['cells'])
+    top = sorted(scores)[-20:] if scores else [0]
+    summary.append(dict(arm=arm, title=title, evals=len(rows), cells=cells,
+                        median=statistics.median(scores) if scores else 0,
+                        top20=statistics.mean(top), best=max(scores) if scores else 0))
+    picks = picks_for(arm, arm_dir)
+    pick_json = os.path.join(out, f'{arm}-picks.json')
+    json.dump([dict(dir=os.path.abspath(arm_dir), hash=h, seed=f'{s:016x}', label=f'{arm}-{i:02d}')
+               for i, (h, s, sc, k) in enumerate(picks)], open(pick_json, 'w'))
+    exp = os.path.join(out, arm)
+    subprocess.run([bin_for(arm), 'export', pick_json, exp, f'overnight-{arm}',
+                    '--steps', str(steps), '--frames', str(frames)], check=True)
+    index = json.load(open(os.path.join(exp, 'index.json')))
+    cards = []
+    for item, (h, s, sc, key) in zip(index, picks):
+        g = item['genome']
+        knobs = f"R {g['rule']['R']:.1f} · fill {g.get('fill', 1):.2f} · dt {g['dt']:.2f} · θ_A {g['theta_a']:.2f}"
+        if g['family'] == 'Multi':
+            knobs += f" · β {g['beta']:.0f} · mut {g['mutation_p']:.3f}"
+        sw = [f"{n} {g[n]:+.2f}" for n in ('momentum', 'gravity', 'pull') if g[n] != 0]
+        if sw:
+            knobs += ' · ' + ' · '.join(sw)
+        cards.append(f'''<figure><img src="data:image/gif;base64,{b64(os.path.join(exp, item['gif']))}" alt="{html.escape(item['label'])}">
+<figcaption><b>{html.escape(item['label'])}</b> score {sc:.2f}{' · cell ' + key if key else ''}<br><span class="k">{html.escape(knobs)}</span><br><code>{h} {s:016x}</code></figcaption></figure>''')
+    sections.append(f'''<section><h2>{html.escape(title)}</h2><p>{html.escape(blurb)}</p>
+<p class="k">{len(rows)} evaluations · {cells} archive cells · palette <code>overnight-{arm}</code></p>
+<div class="grid">{''.join(cards)}</div></section>''')
+
+rows_html = ''.join(f"<tr><td>{html.escape(s['title'])}</td><td>{s['evals']}</td><td>{s['cells']}</td><td>{s['median']:.2f}</td><td>{s['top20']:.2f}</td><td>{s['best']:.2f}</td></tr>" for s in summary)
+page = f'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Overnight Flow-Lenia search</title>
+<style>
+:root {{ --bg:#fbfaf7; --fg:#1d1c1a; --muted:#6b6862; --card:#ffffff; --line:#e4e1da; }}
+@media (prefers-color-scheme: dark) {{ :root:not([data-theme="light"]) {{ --bg:#141413; --fg:#ecebe6; --muted:#9c998f; --card:#1e1e1c; --line:#33322f; }} }}
+:root[data-theme="dark"] {{ --bg:#141413; --fg:#ecebe6; --muted:#9c998f; --card:#1e1e1c; --line:#33322f; }}
+body {{ background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; margin:0 auto; max-width:1200px; padding:24px 16px; }}
+h1 {{ font-size:26px; margin:0 0 4px; }} h2 {{ font-size:20px; margin:32px 0 4px; }}
+p {{ max-width:72ch; }} .k {{ color:var(--muted); font-size:13px; }}
+.grid {{ display:grid; grid-template-columns:repeat(auto-fill, minmax(220px, 1fr)); gap:12px; }}
+figure {{ margin:0; background:var(--card); border:1px solid var(--line); border-radius:8px; overflow:hidden; }}
+figure img {{ width:100%; display:block; image-rendering:pixelated; background:#000; }}
+figcaption {{ padding:8px 10px; font-size:13px; }} code {{ font-size:11px; color:var(--muted); }}
+table {{ border-collapse:collapse; font-size:14px; }} td, th {{ border-bottom:1px solid var(--line); padding:4px 12px 4px 0; text-align:left; }}
+</style></head><body>
+<h1>Overnight Flow-Lenia search</h1>
+<p class="k">Each arm searched its own model class at 256² for 1500 steps per candidate, on one RTX 4090. Scores are the cheap lifelike score: patchy at creature scale, concentrated, active but coherent over 20 steps, several bodies, and (multispecies) several species with turnover. They are not a judgement of taste. Each clip is a fresh rerun from (genome, seed) for {steps} steps. Load any arm in the viewer with <code>viewer --load overnight-&lt;arm&gt;</code>.</p>
+<table><tr><th>Arm</th><th>Evaluations</th><th>Archive cells</th><th>Median score</th><th>Mean of top 20</th><th>Best</th></tr>{rows_html}</table>
+{''.join(sections)}
+</body></html>'''
+with open(os.path.join(out, 'index.html'), 'w') as f:
+    f.write(page)
+print('wrote', os.path.join(out, 'index.html'), os.path.getsize(os.path.join(out, 'index.html')) // 1024, 'KB')

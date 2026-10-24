@@ -1,0 +1,9 @@
+[project]
+name = "flow-lenia-fm"
+version = "0.1.0"
+description = "Foundation-model embeddings of search thumbnails (DINOv2), for novelty and gallery ordering"
+requires-python = "==3.12.*"
+dependencies = ["torch==2.9.*", "torchvision", "transformers>=4.50", "pillow", "numpy"]
+
+[tool.uv]
+package = false
