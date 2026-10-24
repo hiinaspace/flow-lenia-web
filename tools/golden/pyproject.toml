@@ -1,0 +1,20 @@
+[project]
+name = "flow-lenia-golden"
+version = "0.1.0"
+description = "Dumps reference states from Thomick/FlowLenia (CPU JAX) for the sim's golden tests"
+requires-python = "==3.10.*"
+dependencies = [
+    # Pinned to the reference repo's era (its requirements.txt); newer jax
+    # arrays are unhashable and break its dataclass defaults.
+    "jax[cpu]==0.4.26",
+    "numpy==1.26.4",
+    "chex==0.1.86",
+    "jaxtyping==0.2.28",
+    "tqdm==4.66.2",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 100

@@ -1,12 +1,12 @@
-//! Round 0 checks: the loop's plumbing (brush, mass readout, render, hot reload).
+//! Viewer-loop plumbing: brush, mass readout, render, hot reload.
 //! Run on the software adapter with `WGPU_ADAPTER_NAME=llvmpipe cargo test`.
 
-use sim::{Sim, default_shader_dir};
+use sim::{Rule, Sim, Transport, default_shader_dir};
 
 const N: u32 = 128;
 
 fn sim() -> Sim {
-    Sim::headless(N, N, None).expect("sim")
+    Sim::headless(N, None, Rule::random(1, 10), Transport::default()).expect("sim")
 }
 
 /// CPU twin of brush.wgsl on a blank grid.
@@ -51,23 +51,6 @@ fn erase_clamps_at_zero() {
 }
 
 #[test]
-fn placeholder_step_conserves_mass() {
-    let mut s = sim();
-    s.seed_random_patch(7, 0.25);
-    s.diffusion = 0.2;
-    let m0 = s.total_mass();
-    for _ in 0..20 {
-        s.step(100);
-    }
-    let m1 = s.total_mass();
-    let drift = (m1 - m0).abs() / m0;
-    assert_eq!(s.steps, 2000);
-    assert!(drift < 1e-5, "relative drift {drift:e} ({m0} -> {m1})");
-    // It did actually move: the patch has spread outside its square.
-    assert!(s.read_mass()[0] > 0.0);
-}
-
-#[test]
 fn render_writes_colormap() {
     let mut s = sim();
     s.seed_blank();
@@ -92,7 +75,13 @@ fn hot_reload_keeps_old_pipelines_on_error() {
         let src = default_shader_dir().join(format!("{name}.wgsl"));
         std::fs::copy(src, dir.path().join(format!("{name}.wgsl"))).unwrap();
     }
-    let mut s = Sim::headless(N, N, Some(dir.path().to_owned())).unwrap();
+    let mut s = Sim::headless(
+        N,
+        Some(dir.path().to_owned()),
+        Rule::random(1, 10),
+        Transport::default(),
+    )
+    .unwrap();
     s.seed_blank();
     s.brush(64.0, 64.0, 10.0, 1.0);
     s.render();

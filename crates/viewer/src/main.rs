@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use eframe::egui;
 use notify::Watcher;
-use sim::Sim;
+use sim::{Border, Rule, Sim, Transport};
 
 const GRID: u32 = 512;
 
@@ -18,9 +18,11 @@ fn main() -> eframe::Result {
     env_logger::init();
     let mut args = std::env::args().skip(1);
     let probe = match args.next().as_deref() {
-        Some("--probe") => Some(PathBuf::from(args.next().unwrap_or("probe.png".into()))),
+        Some("--probe") => Some(Probe::parse(args)),
         Some(other) => {
-            eprintln!("usage: viewer [--probe out.png] (got {other:?})");
+            eprintln!(
+                "usage: viewer [--probe out.png [steps] [patch|scatter] [wall|torus] [ref|<rule seed>]] (got {other:?})"
+            );
             std::process::exit(2);
         }
         None => None,
@@ -39,6 +41,15 @@ fn main() -> eframe::Result {
     )
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Seed {
+    Blank,
+    /// One centred random square.
+    Patch,
+    /// Several random squares at random positions.
+    Scatter,
+}
+
 /// Mass bookkeeping for one brush stroke (pointer down to pointer up).
 struct Stroke {
     mass_before: f64,
@@ -53,6 +64,13 @@ struct App {
     brush_radius: f32,
     brush_amount: f32,
     seed: u64,
+    seed_kind: Seed,
+    /// Patch side as a fraction of the grid (reference example: 40/128).
+    patch_frac: f32,
+    scatter_count: u32,
+    scatter_size: u32,
+    rule_label: String,
+    rule_seed: u64,
     mass: f64,
     /// Mass at the last seed or reset; drift is measured against it.
     mass_baseline: f64,
@@ -68,14 +86,21 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, probe: Option<PathBuf>) -> Result<Self, String> {
+    fn new(cc: &eframe::CreationContext<'_>, probe: Option<Probe>) -> Result<Self, String> {
         let rs = cc
             .wgpu_render_state
             .as_ref()
             .ok_or("wgpu renderer not available")?;
         let shader_dir = sim::default_shader_dir();
         let dir = shader_dir.is_dir().then_some(shader_dir);
-        let mut sim = Sim::new(rs.device.clone(), rs.queue.clone(), GRID, GRID, dir.clone())?;
+        let mut sim = Sim::new(
+            rs.device.clone(),
+            rs.queue.clone(),
+            GRID,
+            dir.clone(),
+            Rule::reference_s1111(),
+            Transport::default(),
+        )?;
         let tex = rs.renderer.write().register_native_texture(
             &rs.device,
             sim.texture_view(),
@@ -99,7 +124,7 @@ impl App {
             None => "embedded shaders (no hot reload)".into(),
         });
 
-        sim.seed_random_patch(1, 0.25);
+        sim.seed_random_patch(1, 0.31);
         let mass = sim.total_mass();
         Ok(Self {
             adapter: format!(
@@ -114,6 +139,12 @@ impl App {
             brush_radius: 12.0,
             brush_amount: 0.05,
             seed: 1,
+            seed_kind: Seed::Patch,
+            patch_frac: 0.31,
+            scatter_count: 8,
+            scatter_size: 40,
+            rule_label: "reference s1111".into(),
+            rule_seed: 0,
             mass,
             mass_baseline: mass,
             stroke: None,
@@ -124,20 +155,41 @@ impl App {
             frame: 0,
             last_frame: Instant::now(),
             steps_per_sec: 0.0,
-            probe: probe.map(Probe::new),
+            probe,
         })
     }
 
-    fn reseed(&mut self, random: bool) {
-        if random {
+    /// Re-seeds the state; `fresh` draws a new random seed number first.
+    fn reseed(&mut self, kind: Seed, fresh: bool) {
+        self.seed_kind = kind;
+        if fresh {
             self.seed += 1;
-            self.sim.seed_random_patch(self.seed, 0.25);
-        } else {
-            self.sim.seed_blank();
+        }
+        match kind {
+            Seed::Blank => self.sim.seed_blank(),
+            Seed::Patch => self.sim.seed_random_patch(self.seed, self.patch_frac),
+            Seed::Scatter => {
+                self.sim
+                    .seed_scatter(self.seed, self.scatter_count, self.scatter_size)
+            }
         }
         self.refresh_mass();
         self.mass_baseline = self.mass;
         self.last_stroke_delta = None;
+    }
+
+    /// Installs a rule and restarts from the current seed, so rules compare on
+    /// the same initial condition.
+    fn set_rule(&mut self, rule: Rule, label: String) {
+        self.sim.set_rule(rule);
+        self.rule_label = label;
+        self.reseed(self.seed_kind, false);
+    }
+
+    fn random_rule(&mut self) {
+        self.rule_seed += 1;
+        let rule = Rule::random(self.rule_seed, 10);
+        self.set_rule(rule, format!("random #{}", self.rule_seed));
     }
 
     fn refresh_mass(&mut self) {
@@ -204,7 +256,7 @@ impl App {
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
-        ui.heading("flow-lenia · round 0");
+        ui.heading("flow-lenia · M1");
         ui.label(egui::RichText::new(&self.adapter).small());
         ui.separator();
 
@@ -220,7 +272,6 @@ impl App {
             }
         });
         ui.add(egui::Slider::new(&mut self.steps_per_frame, 1..=64).text("steps/frame"));
-        ui.add(egui::Slider::new(&mut self.sim.diffusion, 0.0..=0.25).text("diffusion k"));
         ui.add(
             egui::Slider::new(&mut self.sim.color_scale, 0.1..=20.0)
                 .logarithmic(true)
@@ -237,14 +288,50 @@ impl App {
         );
         ui.separator();
 
+        ui.label(format!(
+            "Rule: {}  (R {:.1}, k {})",
+            self.rule_label,
+            self.sim.rule().big_r,
+            self.sim.rule().k()
+        ));
         ui.horizontal(|ui| {
-            if ui.button("Random patch").clicked() {
-                self.reseed(true);
+            if ui.button("Reference").clicked() {
+                self.set_rule(Rule::reference_s1111(), "reference s1111".into());
             }
-            if ui.button("Clear").clicked() {
-                self.reseed(false);
+            if ui.button("Random rule").clicked() {
+                self.random_rule();
             }
         });
+        let mut border = self.sim.transport.border;
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut border, Border::Wall, "wall");
+            ui.radio_value(&mut border, Border::Torus, "torus");
+        });
+        self.sim.transport.border = border;
+        ui.add(egui::Slider::new(&mut self.sim.transport.dt, 0.02..=0.5).text("dt"));
+        ui.separator();
+
+        ui.horizontal(|ui| {
+            if ui.button("Patch").clicked() {
+                self.reseed(Seed::Patch, true);
+            }
+            if ui.button("Scatter").clicked() {
+                self.reseed(Seed::Scatter, true);
+            }
+            if ui.button("Clear").clicked() {
+                self.reseed(Seed::Blank, false);
+            }
+            if ui
+                .button("Restart")
+                .on_hover_text("same seed again")
+                .clicked()
+            {
+                self.reseed(self.seed_kind, false);
+            }
+        });
+        ui.add(egui::Slider::new(&mut self.patch_frac, 0.05..=0.8).text("patch size"));
+        ui.add(egui::Slider::new(&mut self.scatter_count, 1..=40).text("scatter count"));
+        ui.add(egui::Slider::new(&mut self.scatter_size, 8..=128).text("scatter size"));
         ui.label(format!("seed {}", self.seed));
         ui.separator();
 
@@ -280,7 +367,12 @@ impl App {
                     .color(ui.visuals().error_fg_color),
             ),
         };
-        ui.label(egui::RichText::new("keys: space play · . step · r random · c clear").small());
+        ui.label(
+            egui::RichText::new(
+                "keys: space play · . step · r new patch · s scatter · n random rule · c clear",
+            )
+            .small(),
+        );
     }
 
     fn grid_view(&mut self, ui: &mut egui::Ui, dt: f32) {
@@ -307,14 +399,22 @@ impl App {
         if ctx.memory(|m| m.focused().is_some()) {
             return;
         }
-        let (space, dot, r, c) = ctx.input(|i| {
+        let (space, dot, r, c, sc, nr) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Space),
                 i.key_pressed(egui::Key::Period),
                 i.key_pressed(egui::Key::R),
                 i.key_pressed(egui::Key::C),
+                i.key_pressed(egui::Key::S),
+                i.key_pressed(egui::Key::N),
             )
         });
+        if sc {
+            self.reseed(Seed::Scatter, true);
+        }
+        if nr {
+            self.random_rule();
+        }
         if space {
             self.playing = !self.playing;
         }
@@ -322,10 +422,10 @@ impl App {
             self.sim.step(1);
         }
         if r {
-            self.reseed(true);
+            self.reseed(Seed::Patch, true);
         }
         if c {
-            self.reseed(false);
+            self.reseed(Seed::Blank, false);
         }
     }
 }
@@ -371,60 +471,101 @@ impl eframe::App for App {
 }
 
 /// Scripted session for agent checks; drives the same code paths as the UI.
+/// `viewer --probe out.png [steps] [patch|scatter] [wall|torus] [ref|<rule seed>]`
 struct Probe {
     out: PathBuf,
+    steps: u64,
+    seed: Seed,
+    border: Border,
+    rule: Option<u64>,
     frame: u32,
+    phase_start: u32,
+    phase: u8,
     log: Vec<(String, f64)>,
 }
 
 impl Probe {
-    fn new(out: PathBuf) -> Self {
+    fn parse(mut args: impl Iterator<Item = String>) -> Self {
+        let out = PathBuf::from(args.next().unwrap_or("probe.png".into()));
+        let steps = args.next().and_then(|s| s.parse().ok()).unwrap_or(1000);
+        let seed = match args.next().as_deref() {
+            Some("scatter") => Seed::Scatter,
+            _ => Seed::Patch,
+        };
+        let border = match args.next().as_deref() {
+            Some("torus") => Border::Torus,
+            _ => Border::Wall,
+        };
+        let rule = args.next().and_then(|s| s.parse().ok());
         Self {
             out,
+            steps,
+            seed,
+            border,
+            rule,
             frame: 0,
+            phase_start: 0,
+            phase: 0,
             log: Vec::new(),
         }
     }
 
+    fn next_phase(&mut self) {
+        self.phase += 1;
+        self.phase_start = self.frame;
+    }
+
     fn drive(&mut self, app: &mut App, ctx: &egui::Context, dt: f32) {
         self.frame += 1;
-        match self.frame {
-            3 => {
+        let t = self.frame - self.phase_start;
+        match self.phase {
+            // Configure, seed, play.
+            0 if self.frame >= 3 => {
+                app.sim.transport.border = self.border;
+                if let Some(n) = self.rule {
+                    app.rule_seed = n - 1;
+                    app.random_rule();
+                }
                 app.seed = 41;
-                app.reseed(true);
+                app.reseed(self.seed, false);
                 self.log.push(("seeded".into(), app.mass));
-                app.steps_per_frame = 8;
+                app.steps_per_frame = 16;
                 app.playing = true;
+                self.next_phase();
             }
-            33 => {
+            1 if app.sim.steps >= self.steps => {
                 app.playing = false;
                 app.refresh_mass();
-                self.log.push(("after_240_steps".into(), app.mass));
+                self.log.push(("after_play".into(), app.mass));
+                self.next_phase();
             }
-            34..=53 => {
-                // A diagonal stroke in the upper-left, away from the seed patch.
-                let t = (self.frame - 34) as f32;
+            // A diagonal stroke in the upper-left.
+            2 if t < 20 => {
+                let f = t as f32;
                 app.paint(
-                    Some((80.0 + 4.0 * t, 80.0 + 2.0 * t, false)),
+                    Some((60.0 + 4.0 * f, 60.0 + 2.0 * f, false)),
                     dt.max(1.0 / 60.0),
                 );
             }
-            54 => {
+            2 => {
                 app.paint(None, dt);
                 self.log.push(("after_stroke".into(), app.mass));
                 self.log.push((
                     "stroke_delta".into(),
                     app.last_stroke_delta.unwrap_or(f64::NAN),
                 ));
+                self.next_phase();
             }
-            60 => {
+            3 if t == 5 => {
                 let out = self.out.clone();
                 let ctx2 = ctx.clone();
                 let mut summary = format!(
-                    "{{\"adapter\":{:?},\"shaders\":{:?},\"steps\":{}",
+                    "{{\"adapter\":{:?},\"shaders\":{:?},\"rule\":{:?},\"steps\":{},\"steps_per_sec\":{:.0}",
                     app.adapter,
                     app.shader_status.clone().unwrap_or_else(|e| e),
-                    app.sim.steps
+                    app.rule_label,
+                    app.sim.steps,
+                    app.steps_per_sec,
                 );
                 for (k, v) in &self.log {
                     summary.push_str(&format!(",\"{k}\":{v}"));

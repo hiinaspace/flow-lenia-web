@@ -3,3 +3,9 @@
 set -e
 cargo fmt --all --check
 cargo clippy --quiet --all-targets -- -D warnings
+if git diff --cached --name-only | grep -q '^tools/golden/'; then
+    cd tools/golden
+    uvx ruff format --check .
+    uvx ruff check .
+    uvx ty check --python .venv .
+fi
