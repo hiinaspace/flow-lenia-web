@@ -86,6 +86,14 @@ def b64(path):
     with open(path, 'rb') as f:
         return base64.b64encode(f.read()).decode()
 
+
+def src(path, mime):
+    """Image source: a path relative to the page with --link (for a
+    multi-file artifact), else an inline data URI."""
+    if '--link' in sys.argv:
+        return os.path.relpath(path, out)
+    return f'data:{mime};base64,{b64(path)}'
+
 sections, summary = [], []
 for arm, (title, blurb) in ARMS.items():
     arm_dir = os.path.join(night, arm)
@@ -100,12 +108,23 @@ for arm, (title, blurb) in ARMS.items():
     summary.append(dict(arm=arm, title=title, evals=len(rows), cells=cells,
                         median=statistics.median(scores) if scores else 0,
                         top20=statistics.mean(top), best=max(scores) if scores else 0))
-    picks = picks_for(arm, arm_dir)
+    pick_json = os.path.join(out, f'{arm}-picks.json')
+    if '--reuse' in sys.argv and os.path.exists(pick_json):
+        saved = json.load(open(pick_json))
+        sc = {r['hash']: r['score'] for r in rows}
+        cellof = {}
+        if os.path.exists(os.path.join(arm_dir, 'archive.json')):
+            for k, (h, _, _) in json.load(open(os.path.join(arm_dir, 'archive.json')))['cells'].items():
+                cellof[h] = k
+        picks = [(p['hash'], int(p['seed'], 16), sc.get(p['hash'], 0), cellof.get(p['hash'])) for p in saved]
+    else:
+        picks = picks_for(arm, arm_dir)
     pick_json = os.path.join(out, f'{arm}-picks.json')
     json.dump([dict(dir=os.path.abspath(arm_dir), hash=h, seed=f'{s:016x}', label=f'{arm}-{i:02d}')
                for i, (h, s, sc, k) in enumerate(picks)], open(pick_json, 'w'))
     exp = os.path.join(out, arm)
-    subprocess.run([bin_for(arm), 'export', pick_json, exp, f'overnight-{arm}',
+    if not ('--reuse' in sys.argv and os.path.exists(os.path.join(exp, 'index.json'))):
+      subprocess.run([bin_for(arm), 'export', pick_json, exp, f'overnight-{arm}',
                     '--steps', str(steps), '--frames', str(frames), '--side', str(opt('--side', 192))], check=True)
     index = json.load(open(os.path.join(exp, 'index.json')))
     cards = []
@@ -117,30 +136,32 @@ for arm, (title, blurb) in ARMS.items():
         sw = [f"{n} {g[n]:+.2f}" for n in ('momentum', 'gravity', 'pull') if g[n] != 0]
         if sw:
             knobs += ' · ' + ' · '.join(sw)
-        cards.append(f'''<figure><img src="data:image/gif;base64,{b64(os.path.join(exp, item['gif']))}" alt="{html.escape(item['label'])}">
+        cards.append(f'''<figure><img src="{src(os.path.join(exp, item['gif']), 'image/gif')}" alt="{html.escape(item['label'])}">
 <figcaption><b>{html.escape(item['label'])}</b> score {sc:.2f}{' · cell ' + key if key else ''}<br><span class="k">{html.escape(knobs)}</span><br><code>{h} {s:016x}</code></figcaption></figure>''')
     assay_html = ''
     if arm in ('multi', 'evo', 'forces', 'particles') and '--no-assay' not in sys.argv:
         apicks = os.path.join(out, f'{arm}-assay-picks.json')
         json.dump(json.load(open(pick_json))[:opt('--assays', 4)], open(apicks, 'w'))
         adir = os.path.join(out, arm + '-assay')
-        subprocess.run([bin_for(arm), 'assay', apicks, adir, '--steps', str(opt('--assay-steps', 30000)),
+        if not ('--reuse' in sys.argv and os.path.exists(os.path.join(adir, 'assay.json'))):
+          subprocess.run([bin_for(arm), 'assay', apicks, adir, '--steps', str(opt('--assay-steps', 30000)),
                         '--samples', '30'], check=True)
         acards = []
         for it in json.load(open(os.path.join(adir, 'assay.json'))):
             c = it['curve']
-            acards.append(f'''<figure><img src="data:image/gif;base64,{b64(os.path.join(adir, it['gif']))}" alt="{html.escape(it['label'])} timelapse">
+            acards.append(f'''<figure><img src="{src(os.path.join(adir, it['gif']), 'image/gif')}" alt="{html.escape(it['label'])} timelapse">
 <figcaption><b>{html.escape(it['label'])}</b> · {c[-1]['step']} steps<br>{spark([x['species'] for x in c], 'effective species')}{spark([x['seen_bins'] for x in c], 'genome bins ever seen')}{spark([x['turnover'] for x in c], 'turnover')}</figcaption></figure>''')
         assay_html = f'''<h3>Long-run evolution assays</h3><p class="k">Mutation on, {opt('--assay-steps', 30000)} steps. Curves are over mass-weighted genome bins: effective species, bins ever occupied (novelty), and turnover between samples.</p><div class="grid">{''.join(acards)}</div>'''
     census_html = ''
     if arm != 'multi-random' and '--no-census' not in sys.argv:
         cdir = os.path.join(out, arm + '-census')
-        subprocess.run([bin_for(arm), 'census', os.path.abspath(arm_dir), cdir, '--top', str(opt('--census-top', 60))],
+        if not ('--reuse' in sys.argv and os.path.exists(os.path.join(cdir, 'census.json'))):
+          subprocess.run([bin_for(arm), 'census', os.path.abspath(arm_dir), cdir, '--top', str(opt('--census-top', 60))],
                        check=True)
         rows = json.load(open(os.path.join(cdir, 'census.json')))
         moving = [r for r in rows if r['code'].startswith('G')]
         show = (moving[:8] + [r for r in rows if not r['code'].startswith('G')])[:16]
-        ccards = ''.join(f'''<figure class="sm"><img src="data:image/png;base64,{b64(os.path.join(cdir, 'crops', r['example']['crop']))}" alt="{html.escape(r['code'])}">
+        ccards = ''.join(f'''<figure class="sm"><img src="{src(os.path.join(cdir, 'crops', r['example']['crop']), 'image/png')}" alt="{html.escape(r['code'])}">
 <figcaption><b>{html.escape(r['code'])}</b><br>{r['count']} bodies in {r['worlds']} worlds{f" · {r['mean_speed']:.3f} c/step" if r['mean_speed'] is not None else ''}</figcaption></figure>''' for r in show)
         kinds = {k: sum(r['count'] for r in rows if r['code'].startswith(k)) for k in 'SPGZ'}
         census_html = f'''<h3>Census</h3><p class="k">{len(rows)} body codes in the top {opt('--census-top', 60)} worlds. Bodies by class: {kinds['S']} static, {kinds['P']} pulsing, {kinds['G']} gliding, {kinds['Z']} unsettled. Code: class, rotational symmetry order, log2 mass, log2 size{', dominant channel' if arm != 'vanilla' else ''}. Gliders first.</p><div class="grid sm">{ccards}</div>'''
@@ -170,28 +191,40 @@ if os.path.exists(os.path.join(mdir, 'archive.json')) and os.path.exists(os.path
                f'(QD-score {qm:.0f}), random covers {cr} (QD-score {qr:.0f}). QD-score is the sum over cells of the best score.</p>')
 
 rows_html = ''.join(f"<tr><td>{html.escape(s['title'])}</td><td>{s['evals']}</td><td>{s['cells']}</td><td>{s['median']:.2f}</td><td>{s['top20']:.2f}</td><td>{s['best']:.2f}</td></tr>" for s in summary)
-page = f'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Overnight Flow-Lenia search</title>
+page = f'''<title>Overnight Flow-Lenia Search</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600&family=IBM+Plex+Mono:wght@400;500&family=Instrument+Serif&display=swap">
 <style>
-:root {{ --bg:#fbfaf7; --fg:#1d1c1a; --muted:#6b6862; --card:#ffffff; --line:#e4e1da; }}
-@media (prefers-color-scheme: dark) {{ :root:not([data-theme="light"]) {{ --bg:#141413; --fg:#ecebe6; --muted:#9c998f; --card:#1e1e1c; --line:#33322f; }} }}
-:root[data-theme="dark"] {{ --bg:#141413; --fg:#ecebe6; --muted:#9c998f; --card:#1e1e1c; --line:#33322f; }}
-body {{ background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; margin:0 auto; max-width:1200px; padding:24px 16px; }}
-h1 {{ font-size:26px; margin:0 0 4px; }} h2 {{ font-size:20px; margin:32px 0 4px; }}
-p {{ max-width:72ch; }} .k {{ color:var(--muted); font-size:13px; }}
-.grid {{ display:grid; grid-template-columns:repeat(auto-fill, minmax(220px, 1fr)); gap:12px; }}
+/* Layout: a lab plate log. One column of arms, each a strip of specimen cards; numbers in mono. */
+:root {{ --bg:#f6f7f5; --fg:#17201c; --muted:#5d6a63; --card:#ffffff; --line:#dbe1dc; --accent:#1f7a63;
+  --display:"Instrument Serif", Georgia, serif; --body:"IBM Plex Sans", system-ui, sans-serif; --mono:"IBM Plex Mono", ui-monospace, monospace; }}
+@media (prefers-color-scheme: dark) {{ :root:not([data-theme="light"]) {{ --bg:#0f1412; --fg:#e4ebe7; --muted:#93a39a; --card:#18201c; --line:#2a3530; --accent:#5cc9a7; color-scheme:dark; }} }}
+:root[data-theme="dark"] {{ --bg:#0f1412; --fg:#e4ebe7; --muted:#93a39a; --card:#18201c; --line:#2a3530; --accent:#5cc9a7; color-scheme:dark; }}
+body {{ background:var(--bg); color:var(--fg); font:15px/1.55 var(--body); margin:0 auto; max-width:1200px;
+  padding-block:28px 48px; padding-left:max(16px, env(safe-area-inset-left, 0px)); padding-right:max(16px, env(safe-area-inset-right, 0px)); }}
+h1 {{ font:400 44px/1.05 var(--display); margin:0 0 8px; text-wrap:balance; }}
+h2 {{ font:400 30px/1.15 var(--display); margin:40px 0 4px; text-wrap:balance; border-top:1px solid var(--line); padding-top:20px; }}
+h3 {{ font:600 13px/1.3 var(--body); text-transform:uppercase; letter-spacing:.08em; color:var(--accent); margin:24px 0 6px; }}
+p {{ max-width:70ch; margin:6px 0; }} .k {{ color:var(--muted); font-size:13px; }}
+.grid {{ display:grid; grid-template-columns:repeat(auto-fill, minmax(min(100%, 220px), 1fr)); gap:12px; }}
 .grid.sm {{ grid-template-columns:repeat(auto-fill, minmax(120px, 1fr)); }}
-figure {{ margin:0; background:var(--card); border:1px solid var(--line); border-radius:8px; overflow:hidden; }}
-figure img {{ width:100%; display:block; image-rendering:pixelated; background:#000; }}
-figcaption {{ padding:8px 10px; font-size:13px; }} code {{ font-size:11px; color:var(--muted); }}
-table {{ border-collapse:collapse; font-size:14px; }} td, th {{ border-bottom:1px solid var(--line); padding:4px 12px 4px 0; text-align:left; }}
-</style></head><body>
+figure {{ margin:0; background:var(--card); border:1px solid var(--line); border-radius:6px; overflow:hidden; min-width:0; }}
+figure img {{ width:100%; max-width:100%; display:block; image-rendering:pixelated; background:#000; aspect-ratio:1; }}
+figcaption {{ padding:8px 10px; font-size:13px; overflow-wrap:anywhere; }}
+code {{ font:11px var(--mono); color:var(--muted); }}
+.tbl {{ overflow-x:auto; margin:12px 0; }}
+table {{ border-collapse:collapse; font-size:14px; font-variant-numeric:tabular-nums; }}
+td, th {{ border-bottom:1px solid var(--line); padding:5px 16px 5px 0; text-align:left; white-space:nowrap; }}
+th {{ font-weight:600; color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.06em; }}
+td:not(:first-child) {{ font-family:var(--mono); font-size:13px; }}
+svg {{ color:var(--accent); display:block; }}
+</style>
 <h1>Overnight Flow-Lenia search</h1>
-<p class="k">Each arm searched its own model class at 256² for 1500 steps per candidate, on one RTX 4090. Scores are the cheap lifelike score: patchy at creature scale, concentrated, active but coherent over 20 steps, several bodies, and (multispecies) several species with turnover. They are not a judgement of taste. Each clip is a fresh rerun from (genome, seed) for {steps} steps. Load any arm in the viewer with <code>viewer --load overnight-&lt;arm&gt;</code>.</p>
+<p class="k">Each arm searched its own model class at 256², 1500 steps per candidate (4000 for stage 2), for four hours on one RTX 4090. Scores are the cheap lifelike score: patchy at creature scale, concentrated, active but coherent over 20 steps, several bodies, and (multispecies) several species with turnover. They are not a judgement of taste. Each clip is a fresh rerun from (genome, seed) for {steps} steps. Load any arm in the viewer with <code>viewer --load overnight-&lt;arm&gt;</code>.</p>
 {qd_html}
-<table><tr><th>Arm</th><th>Evaluations</th><th>Archive cells</th><th>Median score</th><th>Mean of top 20</th><th>Best</th></tr>{rows_html}</table>
-{''.join(sections)}
-</body></html>'''
+<div class="tbl"><table><tr><th>Arm</th><th>Evaluations</th><th>Archive cells</th><th>Median score</th><th>Mean of top 20</th><th>Best</th></tr>{rows_html}</table></div>
+{''.join(sections)}'''
 with open(os.path.join(out, 'index.html'), 'w') as f:
     f.write(page)
 print('wrote', os.path.join(out, 'index.html'), os.path.getsize(os.path.join(out, 'index.html')) // 1024, 'KB')
