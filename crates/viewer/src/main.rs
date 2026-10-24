@@ -1,8 +1,9 @@
 //! Interactive viewer: steps the sim, paints with the mouse, shows total mass,
 //! and hot-reloads the WGSL in `crates/sim/shaders` on save.
 //!
-//! `viewer --probe out.png` runs a scripted session (seed, play, synthetic brush
-//! stroke), saves a window screenshot, prints a JSON summary and exits.
+//! `viewer --size 1024` picks the grid side (power of two, default 512).
+//! `viewer --probe out.png ...` runs a scripted session (seed, play, synthetic
+//! brush stroke), saves a window screenshot, prints a JSON summary and exits.
 
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -10,23 +11,28 @@ use std::time::Instant;
 
 use eframe::egui;
 use notify::Watcher;
-use sim::{Border, Rule, Sim, Transport};
-
-const GRID: u32 = 512;
+use sim::{Border, Config, Mixing, Mutation, RenderMode, Rule, Sim};
 
 fn main() -> eframe::Result {
     env_logger::init();
-    let mut args = std::env::args().skip(1);
-    let probe = match args.next().as_deref() {
-        Some("--probe") => Some(Probe::parse(args)),
-        Some(other) => {
-            eprintln!(
-                "usage: viewer [--probe out.png [steps] [patch|scatter] [wall|torus] [ref|<rule seed>]] (got {other:?})"
-            );
-            std::process::exit(2);
+    let mut args = std::env::args().skip(1).peekable();
+    let mut grid = 512;
+    let mut probe = None;
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--size" => grid = args.next().and_then(|v| v.parse().ok()).unwrap_or(512),
+            "--probe" => {
+                probe = Some(Probe::parse(&mut args));
+            }
+            other => {
+                eprintln!(
+                    "usage: viewer [--size N] [--probe out.png [steps] [patch|scatter|meta] \
+                     [wall|torus] [ref|<rule seed>|multi:<rule seed>]] (got {other:?})"
+                );
+                std::process::exit(2);
+            }
         }
-        None => None,
-    };
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("flow-lenia")
@@ -37,7 +43,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "flow-lenia",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc, probe)?))),
+        Box::new(move |cc| Ok(Box::new(App::new(cc, grid, probe)?))),
     )
 }
 
@@ -48,6 +54,16 @@ enum Seed {
     Patch,
     /// Several random squares at random positions.
     Scatter,
+    /// Whole map random (the reference's multispecies init).
+    Full,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Model {
+    /// One channel, k = 10, one global rule.
+    Vanilla,
+    /// Three channels, k = 15 (large-map wiring), per-cell rule weights.
+    Multispecies,
 }
 
 /// Mass bookkeeping for one brush stroke (pointer down to pointer up).
@@ -63,8 +79,11 @@ struct App {
     steps_per_frame: u32,
     brush_radius: f32,
     brush_amount: f32,
+    model: Model,
     seed: u64,
     seed_kind: Seed,
+    /// Rule-weight blocks per side for multispecies seeds.
+    p_blocks: u32,
     /// Patch side as a fraction of the grid (reference example: 40/128).
     patch_frac: f32,
     scatter_count: u32,
@@ -86,7 +105,11 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, probe: Option<Probe>) -> Result<Self, String> {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        grid: u32,
+        probe: Option<Probe>,
+    ) -> Result<Self, String> {
         let rs = cc
             .wgpu_render_state
             .as_ref()
@@ -96,10 +119,10 @@ impl App {
         let mut sim = Sim::new(
             rs.device.clone(),
             rs.queue.clone(),
-            GRID,
+            grid,
             dir.clone(),
             Rule::reference_s1111(),
-            Transport::default(),
+            Config::vanilla(&[vec![10]]),
         )?;
         let tex = rs.renderer.write().register_native_texture(
             &rs.device,
@@ -138,8 +161,10 @@ impl App {
             steps_per_frame: 1,
             brush_radius: 12.0,
             brush_amount: 0.05,
+            model: Model::Vanilla,
             seed: 1,
             seed_kind: Seed::Patch,
+            p_blocks: 8,
             patch_frac: 0.31,
             scatter_count: 8,
             scatter_size: 40,
@@ -172,6 +197,14 @@ impl App {
                 self.sim
                     .seed_scatter(self.seed, self.scatter_count, self.scatter_size)
             }
+            Seed::Full => self.sim.seed_full(self.seed),
+        }
+        // Multispecies: every seed starts with a block grid of random rule
+        // weights, so different regions begin as different species.
+        if self.sim.config().embed && kind != Seed::Blank {
+            self.sim.seed_p_blocks(self.seed, self.p_blocks);
+        } else {
+            self.sim.reset_p();
         }
         self.refresh_mass();
         self.mass_baseline = self.mass;
@@ -181,15 +214,55 @@ impl App {
     /// Installs a rule and restarts from the current seed, so rules compare on
     /// the same initial condition.
     fn set_rule(&mut self, rule: Rule, label: String) {
-        self.sim.set_rule(rule);
+        let cfg = self.sim.config().clone();
+        if let Err(e) = self.sim.set_model(rule, cfg) {
+            self.shader_status = Err(e);
+            return;
+        }
         self.rule_label = label;
         self.reseed(self.seed_kind, false);
     }
 
     fn random_rule(&mut self) {
         self.rule_seed += 1;
-        let rule = Rule::random(self.rule_seed, 10);
+        let k = self.sim.config().k();
+        let rule = Rule::random(self.rule_seed, k);
         self.set_rule(rule, format!("random #{}", self.rule_seed));
+    }
+
+    /// Switches between the vanilla and multispecies models, with each one's
+    /// reference defaults (wiring, transport constants, seed, colouring).
+    fn set_model(&mut self, model: Model) {
+        self.model = model;
+        let (cfg, rule, label, seed, mutation, mode) = match model {
+            Model::Vanilla => (
+                Config::vanilla(&[vec![10]]),
+                Rule::reference_s1111(),
+                "reference s1111".to_string(),
+                Seed::Patch,
+                Mutation::default(),
+                RenderMode::Mass,
+            ),
+            Model::Multispecies => {
+                self.rule_seed = self.rule_seed.max(1);
+                (
+                    Config::multispecies(&Config::large_map_matrix()),
+                    Rule::random(self.rule_seed, 15),
+                    format!("random #{}", self.rule_seed),
+                    Seed::Full,
+                    Mutation { p: 0.05, size: 10 },
+                    RenderMode::Species,
+                )
+            }
+        };
+        if let Err(e) = self.sim.set_model(rule, cfg) {
+            self.shader_status = Err(e);
+            return;
+        }
+        self.sim.mutation = mutation;
+        self.sim.render_mode = mode;
+        self.rule_label = label;
+        self.reseed(seed, false);
     }
 
     fn refresh_mass(&mut self) {
@@ -256,7 +329,7 @@ impl App {
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
-        ui.heading("flow-lenia · M1");
+        ui.heading("flow-lenia");
         ui.label(egui::RichText::new(&self.adapter).small());
         ui.separator();
 
@@ -288,6 +361,14 @@ impl App {
         );
         ui.separator();
 
+        let mut model = self.model;
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut model, Model::Vanilla, "vanilla (1 ch)");
+            ui.radio_value(&mut model, Model::Multispecies, "multispecies (3 ch)");
+        });
+        if model != self.model {
+            self.set_model(model);
+        }
         ui.label(format!(
             "Rule: {}  (R {:.1}, k {})",
             self.rule_label,
@@ -295,20 +376,51 @@ impl App {
             self.sim.rule().k()
         ));
         ui.horizontal(|ui| {
-            if ui.button("Reference").clicked() {
+            if self.model == Model::Vanilla && ui.button("Reference").clicked() {
                 self.set_rule(Rule::reference_s1111(), "reference s1111".into());
             }
             if ui.button("Random rule").clicked() {
                 self.random_rule();
             }
         });
-        let mut border = self.sim.transport.border;
+        let mut cfg = self.sim.config_mut();
         ui.horizontal(|ui| {
-            ui.radio_value(&mut border, Border::Wall, "wall");
-            ui.radio_value(&mut border, Border::Torus, "torus");
+            ui.radio_value(cfg.border(), Border::Wall, "wall");
+            ui.radio_value(cfg.border(), Border::Torus, "torus");
         });
-        self.sim.transport.border = border;
-        ui.add(egui::Slider::new(&mut self.sim.transport.dt, 0.02..=0.5).text("dt"));
+        ui.add(egui::Slider::new(cfg.dt(), 0.02..=0.5).text("dt"));
+        ui.add(
+            egui::Slider::new(cfg.theta_a(), 0.25..=8.0)
+                .logarithmic(true)
+                .text("θ_A"),
+        );
+        if self.model == Model::Multispecies {
+            let mut beta = match *cfg.mixing() {
+                Mixing::Softmax(b) => b,
+                Mixing::Proportional => 1.0,
+            };
+            ui.add(
+                egui::Slider::new(&mut beta, 1.0..=1000.0)
+                    .logarithmic(true)
+                    .text("mixing β"),
+            )
+            .on_hover_text(
+                "rule weights pick a source cell with probability ∝ exp(β · mass sent); \
+                     1000 = the reference's beta_param (largest contributor wins), \
+                     1 = its stoch_gene_wise as written (near-uniform scrambling)",
+            );
+            *cfg.mixing() = Mixing::Softmax(beta);
+            ui.add(egui::Slider::new(&mut self.sim.mutation.p, 0.0..=0.5).text("mutation p/step"));
+            ui.add(egui::Slider::new(&mut self.sim.mutation.size, 2..=64).text("mutation size"));
+        }
+        ui.horizontal(|ui| {
+            ui.label("show");
+            ui.radio_value(&mut self.sim.render_mode, RenderMode::Mass, "mass");
+            ui.radio_value(&mut self.sim.render_mode, RenderMode::Channels, "channels");
+            if self.model == Model::Multispecies {
+                ui.radio_value(&mut self.sim.render_mode, RenderMode::Species, "species");
+            }
+        });
         ui.separator();
 
         ui.horizontal(|ui| {
@@ -317,6 +429,13 @@ impl App {
             }
             if ui.button("Scatter").clicked() {
                 self.reseed(Seed::Scatter, true);
+            }
+            if ui
+                .button("Full")
+                .on_hover_text("whole map random")
+                .clicked()
+            {
+                self.reseed(Seed::Full, true);
             }
             if ui.button("Clear").clicked() {
                 self.reseed(Seed::Blank, false);
@@ -332,6 +451,9 @@ impl App {
         ui.add(egui::Slider::new(&mut self.patch_frac, 0.05..=0.8).text("patch size"));
         ui.add(egui::Slider::new(&mut self.scatter_count, 1..=40).text("scatter count"));
         ui.add(egui::Slider::new(&mut self.scatter_size, 8..=128).text("scatter size"));
+        if self.model == Model::Multispecies {
+            ui.add(egui::Slider::new(&mut self.p_blocks, 1..=32).text("species blocks/side"));
+        }
         ui.label(format!("seed {}", self.seed));
         ui.separator();
 
@@ -369,13 +491,14 @@ impl App {
         };
         ui.label(
             egui::RichText::new(
-                "keys: space play · . step · r new patch · s scatter · n random rule · c clear",
+                "keys: space play · . step · r patch · s scatter · f full · n random rule · c clear",
             )
             .small(),
         );
     }
 
     fn grid_view(&mut self, ui: &mut egui::Ui, dt: f32) {
+        let n = self.sim.n;
         let side = ui.available_width().min(ui.available_height());
         let size = egui::vec2(side, side);
         let img = egui::Image::new(egui::load::SizedTexture::new(self.tex, size))
@@ -388,7 +511,7 @@ impl App {
             .filter(|_| primary || secondary)
             .map(|p| {
                 let uv = (p - resp.rect.min) / resp.rect.size();
-                (uv.x * GRID as f32, uv.y * GRID as f32, secondary)
+                (uv.x * n as f32, uv.y * n as f32, secondary)
             });
         if self.probe.is_none() {
             self.paint(at, dt);
@@ -399,7 +522,7 @@ impl App {
         if ctx.memory(|m| m.focused().is_some()) {
             return;
         }
-        let (space, dot, r, c, sc, nr) = ctx.input(|i| {
+        let (space, dot, r, c, sc, nr, full) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Space),
                 i.key_pressed(egui::Key::Period),
@@ -407,8 +530,12 @@ impl App {
                 i.key_pressed(egui::Key::C),
                 i.key_pressed(egui::Key::S),
                 i.key_pressed(egui::Key::N),
+                i.key_pressed(egui::Key::F),
             )
         });
+        if full {
+            self.reseed(Seed::Full, true);
+        }
         if sc {
             self.reseed(Seed::Scatter, true);
         }
@@ -463,8 +590,10 @@ impl eframe::App for App {
         self.sim.render();
 
         egui::Panel::left("controls")
-            .exact_size(300.0)
-            .show(ui, |ui| self.controls(ui));
+            .exact_size(320.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.controls(ui));
+            });
         egui::CentralPanel::default().show(ui, |ui| self.grid_view(ui, dt));
         ctx.request_repaint();
     }
@@ -477,7 +606,8 @@ struct Probe {
     steps: u64,
     seed: Seed,
     border: Border,
-    rule: Option<u64>,
+    /// `ref`, a vanilla rule seed, or `multi:<rule seed>`.
+    rule: Option<String>,
     frame: u32,
     phase_start: u32,
     phase: u8,
@@ -485,18 +615,19 @@ struct Probe {
 }
 
 impl Probe {
-    fn parse(mut args: impl Iterator<Item = String>) -> Self {
+    fn parse(args: &mut impl Iterator<Item = String>) -> Self {
         let out = PathBuf::from(args.next().unwrap_or("probe.png".into()));
         let steps = args.next().and_then(|s| s.parse().ok()).unwrap_or(1000);
         let seed = match args.next().as_deref() {
             Some("scatter") => Seed::Scatter,
+            Some("meta") | Some("full") => Seed::Full,
             _ => Seed::Patch,
         };
         let border = match args.next().as_deref() {
             Some("torus") => Border::Torus,
             _ => Border::Wall,
         };
-        let rule = args.next().and_then(|s| s.parse().ok());
+        let rule = args.next();
         Self {
             out,
             steps,
@@ -521,11 +652,18 @@ impl Probe {
         match self.phase {
             // Configure, seed, play.
             0 if self.frame >= 3 => {
-                app.sim.transport.border = self.border;
-                if let Some(n) = self.rule {
-                    app.rule_seed = n - 1;
-                    app.random_rule();
+                match self.rule.as_deref() {
+                    Some(r) if r.starts_with("multi:") => {
+                        app.rule_seed = r[6..].parse::<u64>().unwrap_or(1);
+                        app.set_model(Model::Multispecies);
+                    }
+                    Some(r) if r != "ref" => {
+                        app.rule_seed = r.parse::<u64>().unwrap_or(1).saturating_sub(1);
+                        app.random_rule();
+                    }
+                    _ => {}
                 }
+                *app.sim.config_mut().border() = self.border;
                 app.seed = 41;
                 app.reseed(self.seed, false);
                 self.log.push(("seeded".into(), app.mass));

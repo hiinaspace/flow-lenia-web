@@ -1,0 +1,4 @@
+[env]
+# Parallel tests each create their own wgpu device; on sayu's NVIDIA driver
+# that hung the golden suite (no progress, idle GPU). Serial runs are fast.
+RUST_TEST_THREADS = "1"

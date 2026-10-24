@@ -1,25 +1,37 @@
 //! GPU simulation core: owns the grid buffers and compute pipelines, no windowing.
 //!
-//! Vanilla single-channel Flow-Lenia (M1), ported from Thomick/FlowLenia's
-//! `flowlenia_vanilla.py`. Shaders load from a directory at runtime (for hot
-//! reload) and fall back to copies embedded at build time.
+//! Flow-Lenia ported from Thomick/FlowLenia: multi-channel vanilla
+//! (`flowlenia_vanilla.py`) and parameter embedding (`flowlenia_params.py`,
+//! gene-wise stochastic mixing, beam mutation). Shaders load from a directory
+//! at runtime (for hot reload) and fall back to copies embedded at build time.
 
 pub mod rule;
 
 use std::path::{Path, PathBuf};
 
-pub use rule::{Border, Rule, Transport};
+pub use rule::{Border, Config, Mixing, Rule};
 
-pub const SHADER_NAMES: [&str; 4] = ["lenia", "fft", "brush", "render"];
+pub const SHADER_NAMES: [&str; 8] = [
+    "conv",
+    "fft",
+    "growth",
+    "flow",
+    "transport",
+    "mutate",
+    "brush",
+    "render",
+];
 
-const EMBEDDED: [(&str, &str); 4] = [
-    ("lenia", include_str!("../shaders/lenia.wgsl")),
+const EMBEDDED: [(&str, &str); 8] = [
+    ("conv", include_str!("../shaders/conv.wgsl")),
     ("fft", include_str!("../shaders/fft.wgsl")),
+    ("growth", include_str!("../shaders/growth.wgsl")),
+    ("flow", include_str!("../shaders/flow.wgsl")),
+    ("transport", include_str!("../shaders/transport.wgsl")),
+    ("mutate", include_str!("../shaders/mutate.wgsl")),
     ("brush", include_str!("../shaders/brush.wgsl")),
     ("render", include_str!("../shaders/render.wgsl")),
 ];
-
-const LENIA_ENTRIES: [&str; 5] = ["load", "spectral", "growth", "flow", "transport"];
 
 /// Directory holding the source shaders in this checkout.
 pub fn default_shader_dir() -> PathBuf {
@@ -29,55 +41,104 @@ pub fn default_shader_dir() -> PathBuf {
 const WG: u32 = 8;
 /// Largest grid side the shared-memory FFT supports (fft.wgsl's `sh` array).
 pub const MAX_N: u32 = 2048;
+/// Shader limits: growth/transport accumulate up to 4 channels; the step
+/// uniform carries up to 32 mutation deltas; the mixing window is <= 11 x 11.
+pub const MAX_CHANNELS: usize = 4;
+pub const MAX_KERNELS: usize = 32;
+pub const MAX_DD: i32 = 5;
+/// Per-step uniform entries (one per step in a submission), 256-byte aligned
+/// for dynamic offsets.
+const STEP_STRIDE: u64 = 256;
+const MAX_BATCH: u32 = 64;
+
+/// Beam mutation (reference `beam_mutation`): each step, with probability
+/// `p`, add one N(0, 1) delta per gene to P over a random `size` x `size`
+/// square. Only applies with parameter embedding.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mutation {
+    pub p: f32,
+    pub size: u32,
+}
+
+impl Default for Mutation {
+    fn default() -> Self {
+        Self { p: 0.0, size: 10 }
+    }
+}
+
+/// How the render pass colours the state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderMode {
+    /// Total mass through viridis.
+    Mass = 0,
+    /// Channels as RGB.
+    Channels = 1,
+    /// Hue from the cell's P (species), brightness from total mass.
+    Species = 2,
+}
 
 struct Pipelines {
     load: wgpu::ComputePipeline,
     spectral: wgpu::ComputePipeline,
+    fft: wgpu::ComputePipeline,
     growth: wgpu::ComputePipeline,
     flow: wgpu::ComputePipeline,
     transport: wgpu::ComputePipeline,
-    fft: wgpu::ComputePipeline,
+    transport_mix: wgpu::ComputePipeline,
+    mutate: wgpu::ComputePipeline,
     brush: wgpu::ComputePipeline,
     render: wgpu::ComputePipeline,
 }
 
-/// Bind groups indexed by the current mass buffer where it matters.
-struct Groups {
-    lenia: [wgpu::BindGroup; 2],
-    brush: [wgpu::BindGroup; 2],
-    render: [wgpu::BindGroup; 2],
-    fft_fa: [wgpu::BindGroup; 2], // rows, cols (forward)
-    fft_fk: [wgpu::BindGroup; 2],
-    fft_z: [wgpu::BindGroup; 2], // rows, cols (inverse, cols pass scales by 1/n^2)
-}
-
 struct Layouts {
-    lenia: wgpu::BindGroupLayout,
+    conv: wgpu::BindGroupLayout,
     fft: wgpu::BindGroupLayout,
+    growth: wgpu::BindGroupLayout,
+    flow: wgpu::BindGroupLayout,
+    transport: wgpu::BindGroupLayout,
+    mutate: wgpu::BindGroupLayout,
     brush: wgpu::BindGroupLayout,
     render: wgpu::BindGroupLayout,
 }
 
-/// Buffers whose size depends on the kernel count.
-struct KernelBufs {
-    k: u32,
+/// Buffers whose size depends on the model (channels, kernels).
+struct ModelBufs {
+    mass: [wgpu::Buffer; 2],
+    p: [wgpu::Buffer; 2],
+    fa: wgpu::Buffer,
     fk: wgpu::Buffer,
     z: wgpu::Buffer,
     kp: wgpu::Buffer,
+    u: wgpu::Buffer,
+    disp: wgpu::Buffer,
+}
+
+/// Bind groups. `[m]` indexes the current mass buffer, `[q]` the current P.
+struct Groups {
+    conv: [wgpu::BindGroup; 2],           // [m]
+    growth: [wgpu::BindGroup; 2],         // [q]
+    flow: [wgpu::BindGroup; 2],           // [m]
+    transport: [[wgpu::BindGroup; 2]; 2], // [m][q]
+    mutate: [wgpu::BindGroup; 2],         // [q]
+    brush: [wgpu::BindGroup; 2],          // [m]
+    render: [[wgpu::BindGroup; 2]; 2],    // [m][q]
+    fft_fa: [wgpu::BindGroup; 2],         // rows, cols (forward)
+    fft_fk: [wgpu::BindGroup; 2],
+    fft_z: [wgpu::BindGroup; 2], // rows, cols (inverse, cols pass scales by 1/n^2)
 }
 
 pub struct Sim {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pub n: u32,
-    mass: [wgpu::Buffer; 2],
+    cfg: Config,
+    rule: Rule,
+    bufs: ModelBufs,
     cur: usize,
-    fa: wgpu::Buffer,
-    u: wgpu::Buffer,
-    disp: wgpu::Buffer,
+    pcur: usize,
     twiddle: wgpu::Buffer,
-    kbufs: KernelBufs,
     params: wgpu::Buffer,
+    step_uniform: wgpu::Buffer,
     fft_params: [wgpu::Buffer; 4], // rows fwd, cols fwd, rows inv, cols inv
     brush_params: wgpu::Buffer,
     render_params: wgpu::Buffer,
@@ -87,12 +148,17 @@ pub struct Sim {
     pipes: Pipelines,
     groups: Groups,
     shader_dir: Option<PathBuf>,
-    rule: Rule,
-    pub transport: Transport,
+    rng: SplitMix64,
     /// Steps taken since the last seed.
     pub steps: u64,
-    /// Colormap scale: mass `1/scale` maps to the top of the colormap.
+    /// Steps taken in total; keys the mixing RNG.
+    step_counter: u64,
+    pub mutation: Mutation,
+    /// Colormap scale: mass `1/scale` maps to full brightness.
     pub color_scale: f32,
+    pub render_mode: RenderMode,
+    /// Adapter description, when this Sim created its own device.
+    pub adapter: String,
 }
 
 impl Sim {
@@ -104,37 +170,23 @@ impl Sim {
         n: u32,
         shader_dir: Option<PathBuf>,
         rule: Rule,
-        transport: Transport,
+        cfg: Config,
     ) -> Result<Self, String> {
         if !n.is_power_of_two() || !(16..=MAX_N).contains(&n) {
             return Err(format!(
                 "grid side {n} must be a power of two in 16..={MAX_N}"
             ));
         }
-        let nn = (n * n) as u64;
-        let storage = |label, size| {
+        check_model(&rule, &cfg)?;
+        let uniform = |label, size| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
-        let uniform = |label| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: 48,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
         };
-        let mass = [storage("mass_a", nn * 4), storage("mass_b", nn * 4)];
-        let fa = storage("fa", nn * 8);
-        let u = storage("u", nn * 4);
-        let disp = storage("disp", nn * 16);
-        let twiddle = storage("twiddle", n as u64 / 2 * 8);
+        let twiddle = storage_buffer(&device, "twiddle", n as u64 / 2 * 8);
         let tw: Vec<f32> = (0..n / 2)
             .flat_map(|j| {
                 let t = -2.0 * std::f64::consts::PI * j as f64 / n as f64;
@@ -142,13 +194,13 @@ impl Sim {
             })
             .collect();
         queue.write_buffer(&twiddle, 0, &f32_bytes(&tw));
-        let kbufs = alloc_kernel_bufs(&device, n, rule.k() as u32);
-        let params = uniform("params");
+        let params = uniform("params", 64);
+        let step_uniform = uniform("step", MAX_BATCH as u64 * STEP_STRIDE);
         let fft_params = [
-            uniform("fft_rows_fwd"),
-            uniform("fft_cols_fwd"),
-            uniform("fft_rows_inv"),
-            uniform("fft_cols_inv"),
+            uniform("fft_rows_fwd", 32),
+            uniform("fft_cols_fwd", 32),
+            uniform("fft_rows_inv", 32),
+            uniform("fft_cols_inv", 32),
         ];
         let log2n = n.trailing_zeros();
         let inv_nn = 1.0 / (n as f32 * n as f32);
@@ -166,8 +218,8 @@ impl Sim {
                 &u32_bytes(&[n, log2n, ls, es, inv, scale.to_bits(), 0, 0]),
             );
         }
-        let brush_params = uniform("brush_params");
-        let render_params = uniform("render_params");
+        let brush_params = uniform("brush_params", 32);
+        let render_params = uniform("render_params", 32);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("render"),
             size: wgpu::Extent3d {
@@ -187,32 +239,33 @@ impl Sim {
         let texture_view = texture.create_view(&Default::default());
         let layouts = make_layouts(&device);
         let pipes = build_pipelines(&device, &layouts, &load_sources(shader_dir.as_deref()))?;
-        let res = Resources {
-            mass: &mass,
-            fa: &fa,
-            u: &u,
-            disp: &disp,
-            twiddle: &twiddle,
-            kbufs: &kbufs,
-            params: &params,
-            fft_params: &fft_params,
-            brush_params: &brush_params,
-            render_params: &render_params,
-            texture_view: &texture_view,
-        };
-        let groups = make_groups(&device, &layouts, &res);
+        let bufs = alloc_model(&device, n, cfg.channels, rule.k());
+        let groups = make_groups(
+            &device,
+            &layouts,
+            &Shared {
+                twiddle: &twiddle,
+                params: &params,
+                step: &step_uniform,
+                fft_params: &fft_params,
+                brush_params: &brush_params,
+                render_params: &render_params,
+                texture_view: &texture_view,
+            },
+            &bufs,
+        );
         let mut sim = Self {
             device,
             queue,
             n,
-            mass,
+            cfg: cfg.clone(),
+            rule: rule.clone(),
+            bufs,
             cur: 0,
-            fa,
-            u,
-            disp,
+            pcur: 0,
             twiddle,
-            kbufs,
             params,
+            step_uniform,
             fft_params,
             brush_params,
             render_params,
@@ -222,12 +275,19 @@ impl Sim {
             pipes,
             groups,
             shader_dir,
-            rule: rule.clone(),
-            transport,
+            rng: SplitMix64(0x5eed),
             steps: 0,
+            step_counter: 0,
+            mutation: Mutation::default(),
             color_scale: 1.0,
+            render_mode: if cfg.embed {
+                RenderMode::Species
+            } else {
+                RenderMode::Mass
+            },
+            adapter: "external device".into(),
         };
-        sim.set_rule(rule);
+        sim.set_model(rule, cfg)?;
         Ok(sim)
     }
 
@@ -237,7 +297,7 @@ impl Sim {
         n: u32,
         shader_dir: Option<PathBuf>,
         rule: Rule,
-        transport: Transport,
+        cfg: Config,
     ) -> Result<Self, String> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -245,9 +305,12 @@ impl Sim {
             &instance, None,
         ))
         .map_err(|e| format!("no adapter: {e}"))?;
+        let info = adapter.get_info();
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
             .map_err(|e| format!("no device: {e}"))?;
-        Self::new(device, queue, n, shader_dir, rule, transport)
+        let mut sim = Self::new(device, queue, n, shader_dir, rule, cfg)?;
+        sim.adapter = format!("{} ({:?})", info.name, info.backend);
+        Ok(sim)
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -262,29 +325,54 @@ impl Sim {
         &self.rule
     }
 
-    /// Installs a rule: rebuilds kernels and their spectra. The state is kept.
-    pub fn set_rule(&mut self, rule: Rule) {
-        let k = rule.k() as u32;
-        if k != self.kbufs.k {
-            self.kbufs = alloc_kernel_bufs(&self.device, self.n, k);
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// Transport and crowding constants can change between steps; the
+    /// channel wiring and `embed` go through [`Sim::set_model`].
+    pub fn config_mut(&mut self) -> ConfigMut<'_> {
+        ConfigMut(&mut self.cfg)
+    }
+
+    /// Installs a rule and configuration: rebuilds kernels and their spectra,
+    /// and resets P to the rule's h. The mass is kept when the channel count
+    /// and kernel count are unchanged, otherwise cleared.
+    pub fn set_model(&mut self, rule: Rule, cfg: Config) -> Result<(), String> {
+        check_model(&rule, &cfg)?;
+        let k = rule.k();
+        let realloc = cfg.channels != self.cfg.channels || k != self.rule.k();
+        if realloc {
+            self.bufs = alloc_model(&self.device, self.n, cfg.channels, k);
+            self.cur = 0;
+            self.pcur = 0;
             self.regroup();
         }
+        self.cfg = cfg;
+        let nn = self.cells();
         // Kernels go up as complex (re, 0) and are transformed in place on the GPU.
         let real = rule.kernels(self.n as usize);
         let cplx: Vec<f32> = real.iter().flat_map(|&v| [v, 0.0]).collect();
-        self.queue
-            .write_buffer(&self.kbufs.fk, 0, &f32_bytes(&cplx));
-        let kp: Vec<f32> = (0..rule.k())
-            .flat_map(|i| [rule.m[i], rule.s[i], rule.h[i], 0.0])
+        self.queue.write_buffer(&self.bufs.fk, 0, &f32_bytes(&cplx));
+        let kp: Vec<f32> = (0..k)
+            .flat_map(|i| {
+                let (src, dst) = self.cfg.kernels[i];
+                [rule.m[i], rule.s[i], rule.h[i], (src * 8 + dst) as f32]
+            })
             .collect();
-        self.queue.write_buffer(&self.kbufs.kp, 0, &f32_bytes(&kp));
+        self.queue.write_buffer(&self.bufs.kp, 0, &f32_bytes(&kp));
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
-            self.fft(&mut pass, &self.groups.fft_fk, k);
+            self.fft(&mut pass, &self.groups.fft_fk, k as u32);
         }
         self.queue.submit([enc.finish()]);
         self.rule = rule;
+        if realloc {
+            self.set_mass(&vec![0.0; self.cfg.channels * nn]);
+        }
+        self.reset_p();
+        Ok(())
     }
 
     /// Rebuilds all pipelines from the shader directory. On error the previous
@@ -300,20 +388,20 @@ impl Sim {
     }
 
     fn regroup(&mut self) {
-        let res = Resources {
-            mass: &self.mass,
-            fa: &self.fa,
-            u: &self.u,
-            disp: &self.disp,
-            twiddle: &self.twiddle,
-            kbufs: &self.kbufs,
-            params: &self.params,
-            fft_params: &self.fft_params,
-            brush_params: &self.brush_params,
-            render_params: &self.render_params,
-            texture_view: &self.texture_view,
-        };
-        self.groups = make_groups(&self.device, &self.layouts, &res);
+        self.groups = make_groups(
+            &self.device,
+            &self.layouts,
+            &Shared {
+                twiddle: &self.twiddle,
+                params: &self.params,
+                step: &self.step_uniform,
+                fft_params: &self.fft_params,
+                brush_params: &self.brush_params,
+                render_params: &self.render_params,
+                texture_view: &self.texture_view,
+            },
+            &self.bufs,
+        );
     }
 
     fn groups2d(&self) -> (u32, u32) {
@@ -321,19 +409,27 @@ impl Sim {
     }
 
     fn write_params(&self) {
-        let t = &self.transport;
-        let k = self.kbufs.k;
+        let c = &self.cfg;
+        let k = self.rule.k() as u32;
         let words = [
             self.n,
             k,
             k.div_ceil(2),
-            t.dd as u32,
-            t.dt.to_bits(),
-            t.sigma.to_bits(),
-            (t.dd as f32 - t.sigma).to_bits(), // ma: flow magnitude bound
-            matches!(t.border, Border::Torus) as u32,
-            self.color_scale.to_bits(),
-            0,
+            c.dd as u32,
+            c.dt.to_bits(),
+            c.sigma.to_bits(),
+            (c.dd as f32 - c.sigma).to_bits(), // ma: flow magnitude bound
+            matches!(c.border, Border::Torus) as u32,
+            c.channels as u32,
+            c.theta_a.to_bits(),
+            c.alpha_n.to_bits(),
+            c.embed as u32,
+            matches!(c.mixing, Mixing::Proportional) as u32,
+            match c.mixing {
+                Mixing::Softmax(beta) => beta,
+                Mixing::Proportional => 0.0,
+            }
+            .to_bits(),
             0,
             0,
         ];
@@ -352,8 +448,12 @@ impl Sim {
     /// Steps per queue submission. On natto's iGPU (which also drives the
     /// desktop) a single ~1.6 s submission tripped amdgpu's ring timeout and
     /// reset the gfx ring; keep each submission to tens of milliseconds.
+    /// Cost units per cell: k + 4 per channel (+12 for mixing), calibrated so
+    /// C = 1, k = 10 at 512^2 runs 8 steps (~25 ms on a Radeon 780M).
     fn steps_per_submit(&self) -> u32 {
-        ((1u32 << 21) / (self.n * self.n)).max(1)
+        let per_cell = self.rule.k() + 4 * self.cfg.channels + if self.cfg.embed { 12 } else { 0 };
+        let cost = (self.n as u64 * self.n as u64) * per_cell as u64;
+        ((30_000_000 / cost.max(1)) as u32).clamp(1, MAX_BATCH)
     }
 
     /// Advances `steps` steps, split into short submissions.
@@ -371,39 +471,95 @@ impl Sim {
         self.steps += steps as u64;
     }
 
+    /// Writes the per-step uniform entries for a batch; returns, per step,
+    /// the mutation square's size if that step mutates.
+    fn write_step_uniforms(&mut self, batch: u32) -> Vec<Option<u32>> {
+        let mut bytes = vec![0u8; (batch as u64 * STEP_STRIDE) as usize];
+        let mut events = Vec::with_capacity(batch as usize);
+        let k = self.rule.k();
+        let seed = (self.rng.0 >> 32) as u32;
+        for b in 0..batch {
+            let mut words = [0u32; 8];
+            words[0] = (self.step_counter + b as u64) as u32;
+            words[1] = seed;
+            let mut deltas = [0f32; MAX_KERNELS];
+            let m = self.mutation;
+            let mutate = self.cfg.embed && m.p > 0.0 && self.rng.next_f32() < m.p;
+            let size = m.size.clamp(1, self.n);
+            if mutate {
+                // Reference: loc uniform in [0, n - size) per axis, no wrap.
+                let span = (self.n - size).max(1) as f32;
+                words[2] = (self.rng.next_f32() * span) as u32;
+                words[3] = (self.rng.next_f32() * span) as u32;
+                words[4] = size;
+                for d in deltas.iter_mut().take(k) {
+                    *d = self.rng.next_normal();
+                }
+            }
+            events.push(mutate.then_some(size));
+            let off = (b as u64 * STEP_STRIDE) as usize;
+            bytes[off..off + 32].copy_from_slice(&u32_bytes(&words));
+            bytes[off + 32..off + 32 + 4 * MAX_KERNELS].copy_from_slice(&f32_bytes(&deltas));
+        }
+        self.queue.write_buffer(&self.step_uniform, 0, &bytes);
+        events
+    }
+
     fn submit_steps(&mut self, steps: u32) {
+        let events = self.write_step_uniforms(steps);
         let (gx, gy) = self.groups2d();
-        let npairs = self.kbufs.k.div_ceil(2);
+        let k = self.rule.k() as u32;
+        let channels = self.cfg.channels as u32;
+        let embed = self.cfg.embed;
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
-            for _ in 0..steps {
-                let lenia = &self.groups.lenia[self.cur];
+            for (b, event) in events.iter().enumerate() {
+                let (m, q) = (self.cur, self.pcur);
+                let dynamic = [(b as u64 * STEP_STRIDE) as u32];
                 pass.set_pipeline(&self.pipes.load);
-                pass.set_bind_group(0, lenia, &[]);
+                pass.set_bind_group(0, &self.groups.conv[m], &[]);
                 pass.dispatch_workgroups(gx, gy, 1);
-                self.fft(&mut pass, &self.groups.fft_fa, 1);
+                self.fft(&mut pass, &self.groups.fft_fa, channels);
                 pass.set_pipeline(&self.pipes.spectral);
-                pass.set_bind_group(0, lenia, &[]);
+                pass.set_bind_group(0, &self.groups.conv[m], &[]);
                 pass.dispatch_workgroups(gx, gy, 1);
-                self.fft(&mut pass, &self.groups.fft_z, npairs);
-                for pipe in [&self.pipes.growth, &self.pipes.flow, &self.pipes.transport] {
-                    pass.set_pipeline(pipe);
-                    pass.set_bind_group(0, lenia, &[]);
-                    pass.dispatch_workgroups(gx, gy, 1);
-                }
+                self.fft(&mut pass, &self.groups.fft_z, k.div_ceil(2));
+                pass.set_pipeline(&self.pipes.growth);
+                pass.set_bind_group(0, &self.groups.growth[q], &[]);
+                pass.dispatch_workgroups(gx, gy, 1);
+                pass.set_pipeline(&self.pipes.flow);
+                pass.set_bind_group(0, &self.groups.flow[m], &[]);
+                pass.dispatch_workgroups(gx, gy, 1);
+                pass.set_pipeline(if embed {
+                    &self.pipes.transport_mix
+                } else {
+                    &self.pipes.transport
+                });
+                pass.set_bind_group(0, &self.groups.transport[m][q], &dynamic);
+                pass.dispatch_workgroups(gx, gy, 1);
                 self.cur ^= 1;
+                if embed {
+                    self.pcur ^= 1;
+                }
+                // Reference order: the mutation callback runs after transport.
+                if let Some(size) = *event {
+                    pass.set_pipeline(&self.pipes.mutate);
+                    pass.set_bind_group(0, &self.groups.mutate[self.pcur], &dynamic);
+                    pass.dispatch_workgroups(size.div_ceil(WG), size.div_ceil(WG), 1);
+                }
             }
         }
         self.queue.submit([enc.finish()]);
+        self.step_counter += steps as u64;
     }
 
-    /// Paints mass at grid coordinates (`cx` column, `cy` row); negative
-    /// `amount` erases.
+    /// Paints mass in every channel at grid coordinates (`cx` column, `cy`
+    /// row); negative `amount` erases.
     pub fn brush(&mut self, cx: f32, cy: f32, radius: f32, amount: f32) {
         let words = [
             self.n,
-            self.n,
+            self.cfg.channels as u32,
             cx.to_bits(),
             cy.to_bits(),
             radius.max(0.5).to_bits(),
@@ -416,12 +572,21 @@ impl Sim {
         self.dispatch_one(&self.pipes.brush, &self.groups.brush[self.cur]);
     }
 
-    /// Updates the colormapped texture from the current state.
+    /// Updates the colour texture from the current state.
     pub fn render(&mut self) {
-        let words = [self.n, self.n, self.color_scale.to_bits(), 0];
+        let words = [
+            self.n,
+            self.cfg.channels as u32,
+            self.rule.k() as u32,
+            self.render_mode as u32,
+            self.color_scale.to_bits(),
+            0,
+            0,
+            0,
+        ];
         self.queue
             .write_buffer(&self.render_params, 0, &u32_bytes(&words));
-        self.dispatch_one(&self.pipes.render, &self.groups.render[self.cur]);
+        self.dispatch_one(&self.pipes.render, &self.groups.render[self.cur][self.pcur]);
     }
 
     fn dispatch_one(&self, pipe: &wgpu::ComputePipeline, group: &wgpu::BindGroup) {
@@ -436,67 +601,129 @@ impl Sim {
         self.queue.submit([enc.finish()]);
     }
 
-    /// Replaces the state with `data` (row-major, `n * n`).
+    fn cells(&self) -> usize {
+        (self.n * self.n) as usize
+    }
+
+    /// Replaces the state with `data` (channel-major, each row-major `n * n`).
     pub fn set_mass(&mut self, data: &[f32]) {
-        assert_eq!(data.len(), (self.n * self.n) as usize);
+        assert_eq!(data.len(), self.cfg.channels * self.cells());
         self.queue
-            .write_buffer(&self.mass[self.cur], 0, &f32_bytes(data));
+            .write_buffer(&self.bufs.mass[self.cur], 0, &f32_bytes(data));
         self.steps = 0;
     }
 
+    /// Replaces P (gene-major, each row-major `n * n`).
+    pub fn set_p(&mut self, data: &[f32]) {
+        assert_eq!(data.len(), self.rule.k() * self.cells());
+        self.queue
+            .write_buffer(&self.bufs.p[self.pcur], 0, &f32_bytes(data));
+    }
+
+    /// P = the rule's h everywhere (a single species).
+    pub fn reset_p(&mut self) {
+        let nn = self.cells();
+        let data: Vec<f32> = self
+            .rule
+            .h
+            .iter()
+            .flat_map(|&h| std::iter::repeat_n(h, nn))
+            .collect();
+        self.set_p(&data);
+    }
+
+    /// P set per block of a `blocks x blocks` grid, each block a uniform [0, 1)
+    /// vector (reference `init_activation_params_grid`). Deterministic in `seed`.
+    pub fn seed_p_blocks(&mut self, seed: u64, blocks: u32) {
+        let (n, k) = (self.n as usize, self.rule.k());
+        let blocks = (blocks as usize).clamp(1, n);
+        let mut rng = SplitMix64(seed ^ 0xb10c);
+        let table: Vec<f32> = (0..blocks * blocks * k).map(|_| rng.next_f32()).collect();
+        let side = n.div_ceil(blocks);
+        let mut data = vec![0f32; k * n * n];
+        for g in 0..k {
+            for y in 0..n {
+                for x in 0..n {
+                    let b = (y / side) * blocks + x / side;
+                    data[g * n * n + y * n + x] = table[b * k + g];
+                }
+            }
+        }
+        self.set_p(&data);
+    }
+
     pub fn seed_blank(&mut self) {
-        self.set_mass(&vec![0.0; (self.n * self.n) as usize]);
+        self.set_mass(&vec![0.0; self.cfg.channels * self.cells()]);
+    }
+
+    /// Uniform [0, 1) in every cell and channel (the reference's full-map init).
+    pub fn seed_full(&mut self, seed: u64) {
+        let mut rng = SplitMix64(seed);
+        let data: Vec<f32> = (0..self.cfg.channels * self.cells())
+            .map(|_| rng.next_f32())
+            .collect();
+        self.set_mass(&data);
     }
 
     /// Uniform random values in [0, 1) over a centred square covering `frac`
-    /// of each side; zero elsewhere. Deterministic in `seed`.
+    /// of each side, in every channel; zero elsewhere. Deterministic in `seed`.
     pub fn seed_random_patch(&mut self, seed: u64, frac: f32) {
         let n = self.n as usize;
         let p = (n as f32 * frac) as usize;
         let o = (n - p) / 2;
         let mut rng = SplitMix64(seed);
-        let mut data = vec![0.0f32; n * n];
-        for y in o..o + p {
-            for x in o..o + p {
-                data[y * n + x] = rng.next_f32();
-            }
-        }
-        self.set_mass(&data);
-    }
-
-    /// `count` random patches of side `size` cells at random positions,
-    /// uniform [0, 1) inside each (overlaps add). Deterministic in `seed`.
-    pub fn seed_scatter(&mut self, seed: u64, count: u32, size: u32) {
-        let n = self.n as usize;
-        let size = (size as usize).clamp(1, n);
-        let mut rng = SplitMix64(seed);
-        let mut data = vec![0.0f32; n * n];
-        for _ in 0..count {
-            let oy = (rng.next_f32() * (n - size) as f32) as usize;
-            let ox = (rng.next_f32() * (n - size) as f32) as usize;
-            for y in oy..oy + size {
-                for x in ox..ox + size {
-                    data[y * n + x] += rng.next_f32();
+        let mut data = vec![0.0f32; self.cfg.channels * n * n];
+        for c in 0..self.cfg.channels {
+            for y in o..o + p {
+                for x in o..o + p {
+                    data[c * n * n + y * n + x] = rng.next_f32();
                 }
             }
         }
         self.set_mass(&data);
     }
 
-    /// Current state (blocking readback), row-major `n * n`.
+    /// `count` random patches of side `size` cells at random positions,
+    /// uniform [0, 1) inside each in every channel (overlaps add).
+    /// Deterministic in `seed`.
+    pub fn seed_scatter(&mut self, seed: u64, count: u32, size: u32) {
+        let n = self.n as usize;
+        let size = (size as usize).clamp(1, n);
+        let mut rng = SplitMix64(seed);
+        let mut data = vec![0.0f32; self.cfg.channels * n * n];
+        for _ in 0..count {
+            let oy = (rng.next_f32() * (n - size) as f32) as usize;
+            let ox = (rng.next_f32() * (n - size) as f32) as usize;
+            for c in 0..self.cfg.channels {
+                for y in oy..oy + size {
+                    for x in ox..ox + size {
+                        data[c * n * n + y * n + x] += rng.next_f32();
+                    }
+                }
+            }
+        }
+        self.set_mass(&data);
+    }
+
+    /// Current state (blocking readback), channel-major, each row-major.
     pub fn read_mass(&self) -> Vec<f32> {
-        bytes_f32(&self.read_buffer(&self.mass[self.cur]))
+        bytes_f32(&self.read_buffer(&self.bufs.mass[self.cur]))
     }
 
-    /// Growth field U from the most recent step.
+    /// Current P (blocking readback), gene-major, each row-major.
+    pub fn read_p(&self) -> Vec<f32> {
+        bytes_f32(&self.read_buffer(&self.bufs.p[self.pcur]))
+    }
+
+    /// Growth field U per channel from the most recent step.
     pub fn read_u(&self) -> Vec<f32> {
-        bytes_f32(&self.read_buffer(&self.u))
+        bytes_f32(&self.read_buffer(&self.bufs.u))
     }
 
-    /// Clipped displacement `dt * F` from the most recent step, as
-    /// (axis 0, axis 1) pairs.
+    /// Clipped displacement `dt * F` per channel from the most recent step, as
+    /// (axis 0, axis 1) pairs, channel-major.
     pub fn read_disp(&self) -> Vec<[f32; 2]> {
-        bytes_f32(&self.read_buffer(&self.disp))
+        bytes_f32(&self.read_buffer(&self.bufs.disp))
             .as_chunks::<4>()
             .0
             .iter()
@@ -507,9 +734,9 @@ impl Sim {
     /// Per-kernel convolutions before growth from the most recent step,
     /// kernel-major (unpacked from the paired inverse FFTs).
     pub fn read_u_raw(&self) -> Vec<f32> {
-        let z = bytes_f32(&self.read_buffer(&self.kbufs.z));
-        let nn = (self.n * self.n) as usize;
-        let k = self.kbufs.k as usize;
+        let z = bytes_f32(&self.read_buffer(&self.bufs.z));
+        let nn = self.cells();
+        let k = self.rule.k();
         let mut out = vec![0f32; k * nn];
         for ki in 0..k {
             let (pair, part) = (ki / 2, ki % 2);
@@ -520,8 +747,8 @@ impl Sim {
         out
     }
 
-    /// Total mass, summed in f64 on the CPU so the sum's own rounding stays far
-    /// below the drift being measured.
+    /// Total mass over all channels, summed in f64 on the CPU so the sum's own
+    /// rounding stays far below the drift being measured.
     pub fn total_mass(&self) -> f64 {
         self.read_mass().iter().map(|&v| v as f64).sum()
     }
@@ -586,6 +813,83 @@ impl Sim {
     }
 }
 
+/// Mutable access to the [`Config`] fields that don't change buffer layout.
+pub struct ConfigMut<'a>(&'a mut Config);
+
+impl ConfigMut<'_> {
+    pub fn dt(&mut self) -> &mut f32 {
+        &mut self.0.dt
+    }
+
+    pub fn border(&mut self) -> &mut Border {
+        &mut self.0.border
+    }
+
+    pub fn theta_a(&mut self) -> &mut f32 {
+        &mut self.0.theta_a
+    }
+
+    pub fn mixing(&mut self) -> &mut Mixing {
+        &mut self.0.mixing
+    }
+}
+
+fn check_model(rule: &Rule, cfg: &Config) -> Result<(), String> {
+    let k = rule.k();
+    if cfg.k() != k {
+        return Err(format!("rule has {k} kernels, wiring has {}", cfg.k()));
+    }
+    if !(1..=MAX_CHANNELS).contains(&cfg.channels) || k == 0 || k > MAX_KERNELS {
+        return Err(format!(
+            "need 1..={MAX_CHANNELS} channels and 1..={MAX_KERNELS} kernels (got {}, {k})",
+            cfg.channels
+        ));
+    }
+    if !(1..=MAX_DD).contains(&cfg.dd) {
+        return Err(format!("dd must be in 1..={MAX_DD}"));
+    }
+    if cfg
+        .kernels
+        .iter()
+        .any(|&(s, t)| s as usize >= cfg.channels || t as usize >= cfg.channels)
+    {
+        return Err("kernel wiring names a channel that doesn't exist".into());
+    }
+    Ok(())
+}
+
+fn storage_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size.max(16),
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn alloc_model(device: &wgpu::Device, n: u32, channels: usize, k: usize) -> ModelBufs {
+    let nn = (n * n) as u64;
+    let (c, k) = (channels as u64, k as u64);
+    ModelBufs {
+        mass: [
+            storage_buffer(device, "mass_a", c * nn * 4),
+            storage_buffer(device, "mass_b", c * nn * 4),
+        ],
+        p: [
+            storage_buffer(device, "p_a", k * nn * 4),
+            storage_buffer(device, "p_b", k * nn * 4),
+        ],
+        fa: storage_buffer(device, "fa", c * nn * 8),
+        fk: storage_buffer(device, "fk", k * nn * 8),
+        z: storage_buffer(device, "z", k.div_ceil(2) * nn * 8),
+        kp: storage_buffer(device, "kp", k * 16),
+        u: storage_buffer(device, "u", c * nn * 4),
+        disp: storage_buffer(device, "disp", c * nn * 16),
+    }
+}
+
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
@@ -602,34 +906,11 @@ fn bytes_f32(b: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-fn alloc_kernel_bufs(device: &wgpu::Device, n: u32, k: u32) -> KernelBufs {
-    let nn = (n * n) as u64;
-    let storage = |label, size: u64| {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: size.max(16),
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        })
-    };
-    KernelBufs {
-        k,
-        fk: storage("fk", k as u64 * nn * 8),
-        z: storage("z", k.div_ceil(2) as u64 * nn * 8),
-        kp: storage("kp", k as u64 * 16),
-    }
-}
-
-struct Resources<'a> {
-    mass: &'a [wgpu::Buffer; 2],
-    fa: &'a wgpu::Buffer,
-    u: &'a wgpu::Buffer,
-    disp: &'a wgpu::Buffer,
+/// Buffers that don't depend on the model.
+struct Shared<'a> {
     twiddle: &'a wgpu::Buffer,
-    kbufs: &'a KernelBufs,
     params: &'a wgpu::Buffer,
+    step: &'a wgpu::Buffer,
     fft_params: &'a [wgpu::Buffer; 4],
     brush_params: &'a wgpu::Buffer,
     render_params: &'a wgpu::Buffer,
@@ -638,63 +919,64 @@ struct Resources<'a> {
 
 fn make_layouts(device: &wgpu::Device) -> Layouts {
     use wgpu::{BindingType as T, BufferBindingType as B, ShaderStages};
-    let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: ShaderStages::COMPUTE,
+    let buf = |ty, has_dynamic_offset| T::Buffer {
         ty,
-        count: None,
-    };
-    let buf = |ty| T::Buffer {
-        ty,
-        has_dynamic_offset: false,
+        has_dynamic_offset,
         min_binding_size: None,
     };
-    let uni = buf(B::Uniform);
-    let ro = buf(B::Storage { read_only: true });
-    let rw = buf(B::Storage { read_only: false });
-    let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
+    let uni = buf(B::Uniform, false);
+    let step = T::Buffer {
+        ty: B::Uniform,
+        has_dynamic_offset: true,
+        min_binding_size: std::num::NonZeroU64::new(STEP_STRIDE),
+    };
+    let ro = buf(B::Storage { read_only: true }, false);
+    let rw = buf(B::Storage { read_only: false }, false);
+    let tex = T::StorageTexture {
+        access: wgpu::StorageTextureAccess::WriteOnly,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        view_dimension: wgpu::TextureViewDimension::D2,
+    };
+    // Each list must match the declarations in the named shader, in order.
+    let layout = |label, types: &[T]| {
+        let entries: Vec<_> = types
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| wgpu::BindGroupLayoutEntry {
+                binding: i as u32,
+                visibility: ShaderStages::COMPUTE,
+                ty,
+                count: None,
+            })
+            .collect();
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(label),
-            entries,
+            entries: &entries,
         })
     };
     Layouts {
-        // Must match the declarations in lenia.wgsl.
-        lenia: layout(
-            "lenia",
-            &[
-                entry(0, uni),
-                entry(1, ro),
-                entry(2, rw),
-                entry(3, ro),
-                entry(4, rw),
-                entry(5, ro),
-                entry(6, rw),
-                entry(7, rw),
-                entry(8, rw),
-            ],
-        ),
-        fft: layout("fft", &[entry(0, uni), entry(1, ro), entry(2, rw)]),
-        brush: layout("brush", &[entry(0, uni), entry(1, rw)]),
-        render: layout(
-            "render",
-            &[
-                entry(0, uni),
-                entry(1, ro),
-                entry(
-                    2,
-                    T::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                ),
-            ],
-        ),
+        conv: layout("conv", &[uni, ro, rw, ro, rw, ro]),
+        fft: layout("fft", &[uni, ro, rw]),
+        growth: layout("growth", &[uni, ro, ro, ro, rw]),
+        flow: layout("flow", &[uni, ro, ro, rw]),
+        transport: layout("transport", &[uni, step, ro, rw, ro, rw]),
+        mutate: layout("mutate", &[uni, step, rw]),
+        brush: layout("brush", &[uni, rw]),
+        render: layout("render", &[uni, ro, ro, tex]),
     }
 }
 
-fn make_groups(device: &wgpu::Device, l: &Layouts, r: &Resources) -> Groups {
+fn make_groups(device: &wgpu::Device, l: &Layouts, s: &Shared, b: &ModelBufs) -> Groups {
+    fn whole(buf: &wgpu::Buffer) -> wgpu::BindingResource<'_> {
+        buf.as_entire_binding()
+    }
+    let step = || {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: s.step,
+            offset: 0,
+            size: std::num::NonZeroU64::new(STEP_STRIDE),
+        })
+    };
     let bg = |layout: &wgpu::BindGroupLayout, resources: Vec<wgpu::BindingResource>| {
         let entries: Vec<_> = resources
             .into_iter()
@@ -710,46 +992,84 @@ fn make_groups(device: &wgpu::Device, l: &Layouts, r: &Resources) -> Groups {
             entries: &entries,
         })
     };
-    fn b(buf: &wgpu::Buffer) -> wgpu::BindingResource<'_> {
-        buf.as_entire_binding()
-    }
-    let lenia = [0, 1].map(|c| {
-        bg(
-            &l.lenia,
-            vec![
-                b(r.params),
-                b(&r.mass[c]),
-                b(r.fa),
-                b(&r.kbufs.fk),
-                b(&r.kbufs.z),
-                b(&r.kbufs.kp),
-                b(r.u),
-                b(r.disp),
-                b(&r.mass[c ^ 1]),
-            ],
-        )
-    });
-    let brush = [0, 1].map(|c| bg(&l.brush, vec![b(r.brush_params), b(&r.mass[c])]));
-    let render = [0, 1].map(|c| {
-        bg(
-            &l.render,
-            vec![
-                b(r.render_params),
-                b(&r.mass[c]),
-                wgpu::BindingResource::TextureView(r.texture_view),
-            ],
-        )
-    });
     let fft = |cfgs: [usize; 2], data: &wgpu::Buffer| {
-        cfgs.map(|i| bg(&l.fft, vec![b(&r.fft_params[i]), b(r.twiddle), b(data)]))
+        cfgs.map(|i| {
+            bg(
+                &l.fft,
+                vec![whole(&s.fft_params[i]), whole(s.twiddle), whole(data)],
+            )
+        })
     };
     Groups {
-        lenia,
-        brush,
-        render,
-        fft_fa: fft([0, 1], r.fa),
-        fft_fk: fft([0, 1], &r.kbufs.fk),
-        fft_z: fft([2, 3], &r.kbufs.z),
+        conv: [0, 1].map(|m| {
+            bg(
+                &l.conv,
+                vec![
+                    whole(s.params),
+                    whole(&b.mass[m]),
+                    whole(&b.fa),
+                    whole(&b.fk),
+                    whole(&b.z),
+                    whole(&b.kp),
+                ],
+            )
+        }),
+        growth: [0, 1].map(|q| {
+            bg(
+                &l.growth,
+                vec![
+                    whole(s.params),
+                    whole(&b.z),
+                    whole(&b.kp),
+                    whole(&b.p[q]),
+                    whole(&b.u),
+                ],
+            )
+        }),
+        flow: [0, 1].map(|m| {
+            bg(
+                &l.flow,
+                vec![
+                    whole(s.params),
+                    whole(&b.mass[m]),
+                    whole(&b.u),
+                    whole(&b.disp),
+                ],
+            )
+        }),
+        transport: [0, 1].map(|m| {
+            [0, 1].map(|q| {
+                bg(
+                    &l.transport,
+                    vec![
+                        whole(s.params),
+                        step(),
+                        whole(&b.disp),
+                        whole(&b.mass[m ^ 1]),
+                        whole(&b.p[q]),
+                        whole(&b.p[q ^ 1]),
+                    ],
+                )
+            })
+        }),
+        mutate: [0, 1].map(|q| bg(&l.mutate, vec![whole(s.params), step(), whole(&b.p[q])])),
+        brush: [0, 1].map(|m| bg(&l.brush, vec![whole(s.brush_params), whole(&b.mass[m])])),
+        render: [0, 1].map(|m| {
+            [0, 1].map(|q| {
+                bg(
+                    &l.render,
+                    vec![
+                        whole(s.render_params),
+                        whole(&b.mass[m]),
+                        whole(&b.p[q]),
+                        wgpu::BindingResource::TextureView(s.texture_view),
+                    ],
+                )
+            })
+        }),
+        fft_fa: fft([0, 1], &b.fa),
+        fft_fk: fft([0, 1], &b.fk),
+        fft_z: fft([2, 3], &b.z),
     }
 }
 
@@ -776,20 +1096,17 @@ fn build_pipelines(
             .expect("known shader")
             .1
     };
-    let pipeline_layout = |bgl: &wgpu::BindGroupLayout| {
-        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(bgl)],
-            immediate_size: 0,
-        })
-    };
     let build = |name: &str, layout: &wgpu::BindGroupLayout, entries: &[&str]| {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(name),
             source: wgpu::ShaderSource::Wgsl(src(name).as_str().into()),
         });
-        let pl = pipeline_layout(layout);
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(layout)],
+            immediate_size: 0,
+        });
         let pipes: Vec<_> = entries
             .iter()
             .map(|entry| {
@@ -808,20 +1125,24 @@ fn build_pipelines(
             None => Ok(pipes),
         }
     };
-    let [load, spectral, growth, flow, transport]: [wgpu::ComputePipeline; 5] =
-        build("lenia", &layouts.lenia, &LENIA_ENTRIES)?
-            .try_into()
-            .map_err(|_| "lenia pipeline count".to_string())?;
     let one = |name: &str, layout| -> Result<wgpu::ComputePipeline, String> {
         Ok(build(name, layout, &["main"])?.remove(0))
     };
+    let mut conv = build("conv", &layouts.conv, &["load", "spectral"])?;
+    let mut transport = build(
+        "transport",
+        &layouts.transport,
+        &["transport", "transport_mix"],
+    )?;
     Ok(Pipelines {
-        load,
-        spectral,
-        growth,
-        flow,
-        transport,
+        spectral: conv.remove(1),
+        load: conv.remove(0),
         fft: one("fft", &layouts.fft)?,
+        growth: one("growth", &layouts.growth)?,
+        flow: one("flow", &layouts.flow)?,
+        transport_mix: transport.remove(1),
+        transport: transport.remove(0),
+        mutate: one("mutate", &layouts.mutate)?,
         brush: one("brush", &layouts.brush)?,
         render: one("render", &layouts.render)?,
     })
@@ -840,5 +1161,12 @@ impl SplitMix64 {
 
     pub(crate) fn next_f32(&mut self) -> f32 {
         (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// Standard normal via Box-Muller.
+    fn next_normal(&mut self) -> f32 {
+        let u1 = ((self.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+        let u2 = (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64;
+        ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32
     }
 }

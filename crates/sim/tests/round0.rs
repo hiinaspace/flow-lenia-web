@@ -1,12 +1,12 @@
 //! Viewer-loop plumbing: brush, mass readout, render, hot reload.
 //! Run on the software adapter with `WGPU_ADAPTER_NAME=llvmpipe cargo test`.
 
-use sim::{Rule, Sim, Transport, default_shader_dir};
+use sim::{Config, Rule, Sim, default_shader_dir};
 
 const N: u32 = 128;
 
 fn sim() -> Sim {
-    Sim::headless(N, None, Rule::random(1, 10), Transport::default()).expect("sim")
+    Sim::headless(N, None, Rule::random(1, 10), Config::vanilla(&[vec![10]])).expect("sim")
 }
 
 /// CPU twin of brush.wgsl on a blank grid.
@@ -79,7 +79,7 @@ fn hot_reload_keeps_old_pipelines_on_error() {
         N,
         Some(dir.path().to_owned()),
         Rule::random(1, 10),
-        Transport::default(),
+        Config::vanilla(&[vec![10]]),
     )
     .unwrap();
     s.seed_blank();
@@ -100,7 +100,10 @@ fn hot_reload_keeps_old_pipelines_on_error() {
     // A valid edit takes effect: force every pixel to pure red.
     std::fs::write(
         &render,
-        good.replace("vec4f(c, 1.0)", "vec4f(1.0, 0.0, 0.0, 1.0)"),
+        good.replace(
+            "textureStore(out, vec2i(g.xy), ",
+            "textureStore(out, vec2i(g.xy), vec4f(1.0, 0.0, 0.0, 1.0)); return; // ",
+        ),
     )
     .unwrap();
     s.reload_shaders().unwrap();

@@ -27,23 +27,93 @@ pub struct Rule {
     pub w: Vec<[f32; 3]>,
 }
 
-/// Transport constants; reference defaults are dt 0.2, sigma 0.65, dd 5, wall.
+/// How each gene of an arriving cell's P is chosen among the sources in its
+/// window (parameter embedding).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Transport {
+#[serde(rename_all = "lowercase")]
+pub enum Mixing {
+    /// Probability proportional to exp(beta * mass sent). beta = 1 is the
+    /// reference code's `stoch_gene_wise` (mass used directly as logits:
+    /// near-uniform over the window once mass is ~1); beta = 1000 is its
+    /// `beta_param` for the softmax variants (the largest contributor wins).
+    Softmax(f32),
+    /// Probability proportional to the mass sent; sources sending nothing
+    /// are never picked, and a cell receiving nothing keeps its own P. In
+    /// dense runs this still scrambles P gene by gene (seen 2026-10-23), like
+    /// beta = 1; beta = 1000 keeps species coherent.
+    Proportional,
+}
+
+/// Model configuration: channel wiring, transport constants, and whether
+/// rule weights are embedded per cell.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Config {
+    pub channels: usize,
+    /// Per kernel: (source channel, target channel), in the reference's
+    /// `conn_from_matrix` order.
+    pub kernels: Vec<(u32, u32)>,
     pub dt: f32,
     pub sigma: f32,
     pub dd: i32,
     pub border: Border,
+    /// Crowding: alpha = clamp((A / theta_a)^alpha_n, 0, 1).
+    pub theta_a: f32,
+    pub alpha_n: f32,
+    /// Parameter embedding: per-cell kernel weights P travel with mass and
+    /// are mixed gene-wise (flowlenia_params.py). Off: P is the rule's h.
+    pub embed: bool,
+    pub mixing: Mixing,
 }
 
-impl Default for Transport {
-    fn default() -> Self {
+impl Config {
+    /// Kernel wiring from a connection matrix: `m[s][t]` kernels from channel
+    /// s to channel t (reference `utils.conn_from_matrix`).
+    pub fn wiring(m: &[Vec<u32>]) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        for (s, row) in m.iter().enumerate() {
+            for (t, &count) in row.iter().enumerate() {
+                out.extend(std::iter::repeat_n((s as u32, t as u32), count as usize));
+            }
+        }
+        out
+    }
+
+    /// `flowlenia_vanilla` defaults: theta_A = C, sigma 0.65, wall.
+    pub fn vanilla(m: &[Vec<u32>]) -> Self {
         Self {
+            channels: m.len(),
+            kernels: Self::wiring(m),
             dt: 0.2,
             sigma: 0.65,
             dd: 5,
             border: Border::Wall,
+            theta_a: m.len() as f32,
+            alpha_n: 2.0,
+            embed: false,
+            mixing: Mixing::Proportional,
         }
+    }
+
+    /// `flowlenia_params` defaults: theta_A 2, sigma 0.6, torus, embedded P,
+    /// softmax mixing with its beta_param 1000.
+    pub fn multispecies(m: &[Vec<u32>]) -> Self {
+        Self {
+            sigma: 0.6,
+            border: Border::Torus,
+            theta_a: 2.0,
+            embed: true,
+            mixing: Mixing::Softmax(1000.0),
+            ..Self::vanilla(m)
+        }
+    }
+
+    /// The large-map experiments' 3-channel wiring (k = 15).
+    pub fn large_map_matrix() -> Vec<Vec<u32>> {
+        vec![vec![3, 1, 1], vec![1, 3, 1], vec![1, 1, 3]]
+    }
+
+    pub fn k(&self) -> usize {
+        self.kernels.len()
     }
 }
 
