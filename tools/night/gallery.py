@@ -158,13 +158,13 @@ for arm, (title, blurb) in ARMS.items():
         if not ('--reuse' in sys.argv and os.path.exists(os.path.join(cdir, 'census.json'))):
           subprocess.run([bin_for(arm), 'census', os.path.abspath(arm_dir), cdir, '--top', str(opt('--census-top', 60))],
                        check=True)
-        rows = json.load(open(os.path.join(cdir, 'census.json')))
-        moving = [r for r in rows if r['code'].startswith('G')]
-        show = (moving[:8] + [r for r in rows if not r['code'].startswith('G')])[:16]
+        crows = json.load(open(os.path.join(cdir, 'census.json')))
+        moving = [r for r in crows if r['code'].startswith('G')]
+        show = (moving[:8] + [r for r in crows if not r['code'].startswith('G')])[:16]
         ccards = ''.join(f'''<figure class="sm"><img src="{src(os.path.join(cdir, 'crops', r['example']['crop']), 'image/png')}" alt="{html.escape(r['code'])}">
 <figcaption><b>{html.escape(r['code'])}</b><br>{r['count']} bodies in {r['worlds']} worlds{f" · {r['mean_speed']:.3f} c/step" if r['mean_speed'] is not None else ''}</figcaption></figure>''' for r in show)
-        kinds = {k: sum(r['count'] for r in rows if r['code'].startswith(k)) for k in 'SPGZ'}
-        census_html = f'''<h3>Census</h3><p class="k">{len(rows)} body codes in the top {opt('--census-top', 60)} worlds. Bodies by class: {kinds['S']} static, {kinds['P']} pulsing, {kinds['G']} gliding, {kinds['Z']} unsettled. Code: class, rotational symmetry order, log2 mass, log2 size{', dominant channel' if arm != 'vanilla' else ''}. Gliders first.</p><div class="grid sm">{ccards}</div>'''
+        kinds = {k: sum(r['count'] for r in crows if r['code'].startswith(k)) for k in 'SPGZ'}
+        census_html = f'''<h3>Census</h3><p class="k">{len(crows)} body codes in the top {opt('--census-top', 60)} worlds. Bodies by class: {kinds['S']} static, {kinds['P']} pulsing, {kinds['G']} gliding, {kinds['Z']} unsettled. Code: class, rotational symmetry order, log2 mass, log2 size{', dominant channel' if arm != 'vanilla' else ''}. Gliders first.</p><div class="grid sm">{ccards}</div>'''
     sections.append(f'''<section><h2>{html.escape(title)}</h2><p>{html.escape(blurb)}</p>
 <p class="k">{len(rows)} evaluations · {cells} archive cells · palette <code>overnight-{arm}</code></p>
 <div class="grid">{''.join(cards)}</div>{assay_html}{census_html}</section>''')
