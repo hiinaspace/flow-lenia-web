@@ -370,6 +370,11 @@ fn main() {
             .position(|a| a == "--particles")
             .and_then(|i| args.get(i + 1))
             .and_then(|v| v.parse().ok()),
+        objective: args
+            .iter()
+            .position(|a| a == "--objective")
+            .and_then(|i| args.get(i + 1))
+            .cloned(),
     };
     let disk_cap = (arg::<f32>(&args, "--disk-gb", 3.0) * 1e9) as u64;
     for sub in ["genomes", "thumbs"] {
@@ -428,6 +433,30 @@ fn main() {
         run.archive.cells.len()
     );
 
+    // Warm start: another arm's elites are evaluated first, as the pilot.
+    let mut queue: Vec<Genome> = Vec::new();
+    if let Some(src) = args
+        .iter()
+        .position(|a| a == "--seed-from")
+        .and_then(|i| args.get(i + 1))
+        && run.count == 0
+    {
+        let src = PathBuf::from(src);
+        let a: Archive =
+            serde_json::from_str(&std::fs::read_to_string(src.join("archive.json")).unwrap())
+                .unwrap();
+        let mut cells: Vec<(String, f32, u64)> = a.cells.into_values().collect();
+        cells.sort_by(|x, y| y.1.partial_cmp(&x.1).unwrap());
+        for (h, _, _) in cells.into_iter().take(pilot as usize) {
+            if let Ok(t) = std::fs::read_to_string(src.join("genomes").join(format!("{h}.json")))
+                && let Ok(g) = serde_json::from_str::<Genome>(&t)
+                && g.family == run.arm.family()
+            {
+                queue.push(g);
+            }
+        }
+        eprintln!("seeded {} genomes from {}", queue.len(), src.display());
+    }
     let start = Instant::now();
     let deadline = hours * 3600.0;
     // Elites already replicated in an earlier run of this arm.
@@ -445,7 +474,9 @@ fn main() {
         if !random_only && run.archive.ranges.is_none() && run.count >= pilot {
             run.calibrate();
         }
-        let (g, origin) = if random_only
+        let (g, origin) = if let Some(g) = queue.pop() {
+            (g, "seeded")
+        } else if random_only
             || run.archive.ranges.is_none()
             || run.archive.cells.is_empty()
             || run.next_f32() < 0.1

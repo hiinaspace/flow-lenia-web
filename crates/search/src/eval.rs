@@ -22,6 +22,10 @@ pub struct Protocol {
     /// resample every k steps; `None` is grid transport.
     #[serde(default)]
     pub particles: Option<u32>,
+    /// `lifelike` (default) or `evo`: the lifelike gate times a reward for
+    /// several coexisting species with sustained genome turnover.
+    #[serde(default)]
+    pub objective: Option<String>,
 }
 
 impl Default for Protocol {
@@ -32,6 +36,7 @@ impl Default for Protocol {
             checkpoints: 8,
             blocks: 4,
             particles: None,
+            objective: None,
         }
     }
 }
@@ -247,7 +252,10 @@ impl Lab {
             m
         };
         let descriptor = descriptor(&metrics);
-        let score = lifelike(&metrics, g.family);
+        let mut score = lifelike(&metrics, g.family);
+        if proto.objective.as_deref() == Some("evo") && g.family == Family::Multi {
+            score *= evolving(&metrics);
+        }
         Ok(Rollout {
             seed,
             metrics,
@@ -482,6 +490,20 @@ fn components(t: &[f32], n: usize, thr: f32) -> (u32, f32) {
     real.sort();
     let median = real.get(real.len() / 2).copied().unwrap_or(0) as f32;
     (real.len() as u32, median)
+}
+
+/// In [0, 1]: rewards 3+ effective species and turnover of the occupied
+/// genome bins between the middle and the end of the run (0.5 is a full
+/// reward; near-total turnover reads as churn, not evolution).
+pub fn evolving(m: &Metrics) -> f32 {
+    let species = ((m.species - 1.5) / 6.0).clamp(0.0, 1.0);
+    let t = m.turnover;
+    let turnover = if t < 0.5 {
+        t / 0.5
+    } else {
+        (1.0 - (t - 0.5) / 0.5).max(0.3)
+    };
+    0.2 + 0.8 * species * turnover
 }
 
 pub fn descriptor(m: &Metrics) -> Vec<f32> {
