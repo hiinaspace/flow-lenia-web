@@ -37,10 +37,19 @@ pub struct Genome {
     pub gravity: f32,
     /// Pull to the centre (negative pushes out).
     pub pull: f32,
+    /// Share of the area covered by the random initial patches; 1 is the
+    /// reference's full-map seed.
+    #[serde(default = "full")]
+    pub fill: f32,
+}
+
+fn full() -> f32 {
+    1.0
 }
 
 /// (lo, hi, log scale). Rule ranges follow `Rule::random`.
-const KNOBS: [(f32, f32, bool); 7] = [
+const KNOBS: [(f32, f32, bool); 8] = [
+    (0.03, 1.0, true),   // fill
     (0.5, 6.0, true),    // theta_a
     (0.05, 0.4, false),  // dt
     (1.0, 1000.0, true), // beta
@@ -100,6 +109,7 @@ impl Genome {
             momentum: 0.0,
             gravity: 0.0,
             pull: 0.0,
+            fill: 1.0,
         }
     }
 
@@ -122,6 +132,7 @@ impl Genome {
             }
         }
         let vals = [
+            self.fill,
             self.theta_a,
             self.dt,
             self.beta,
@@ -131,7 +142,7 @@ impl Genome {
             self.pull,
         ];
         for (i, (&(lo, hi, log), &x)) in KNOBS.iter().zip(&vals).enumerate() {
-            v.push(if i >= 4 {
+            v.push(if i >= 5 {
                 switch_encode(lo, hi, x)
             } else {
                 unlerp(lo, hi, log, x)
@@ -174,22 +185,24 @@ impl Genome {
         let mut knob = |i: usize| {
             let (lo, hi, log) = KNOBS[i];
             let t = next();
-            if i >= 4 {
+            if i >= 5 {
                 switch_decode(lo, hi, t)
             } else {
                 lerp(lo, hi, log, t)
             }
         };
+        let fill = knob(0);
         Self {
             family,
             rule,
-            theta_a: knob(0),
-            dt: knob(1),
-            beta: knob(2),
-            mutation_p: knob(3),
-            momentum: knob(4),
-            gravity: knob(5),
-            pull: knob(6),
+            fill,
+            theta_a: knob(1),
+            dt: knob(2),
+            beta: knob(3),
+            mutation_p: knob(4),
+            momentum: knob(5),
+            gravity: knob(6),
+            pull: knob(7),
         }
     }
 

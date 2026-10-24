@@ -1,0 +1,494 @@
+//! Overnight search driver. One process runs one arm (model class + method)
+//! into its own directory, appending every evaluation to `evals.jsonl` and
+//! keeping an archive it can resume from after a crash.
+//!
+//! search <dir> <arm> [--hours H] [--n N] [--steps S] [--disk-gb G] [--pilot P]
+//!
+//! Arms: `vanilla`, `multi`, `forces` (multi with momentum/gravity/pull
+//! switches). Method: `--random` for the same-budget random-search control,
+//! otherwise MAP-Elites over (activity, compressibility) seeded by a random
+//! pilot. Every candidate is identified by (genome hash, seed), so any entry
+//! can be re-run exactly (`search replay`).
+
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use search::eval::{Lab, Protocol, Rollout};
+use search::genome::{Family, Genome, seed_for};
+use serde::{Deserialize, Serialize};
+
+const GRID: usize = 20;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Arm {
+    Vanilla,
+    Multi,
+    Forces,
+}
+
+impl Arm {
+    fn family(self) -> Family {
+        match self {
+            Arm::Vanilla => Family::Vanilla,
+            _ => Family::Multi,
+        }
+    }
+
+    /// Clamp a genome vector to the arm's subspace.
+    fn constrain(self, v: &mut [f32]) {
+        let d = v.len();
+        if self != Arm::Forces {
+            // Switch genes (last three) off.
+            for x in &mut v[d - 3..] {
+                *x = 0.3;
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Entry {
+    hash: String,
+    seed_index: u64,
+    seed: u64,
+    origin: String,
+    score: f32,
+    cell: Option<(usize, usize)>,
+    secs: f32,
+    #[serde(flatten)]
+    rollout: Rollout,
+    /// Mean score over replicate seeds, once re-evaluated.
+    replicate_score: Option<f32>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Archive {
+    /// cell -> (hash, score, seed)
+    cells: HashMap<String, (String, f32, u64)>,
+    /// Descriptor ranges for the two grid axes, fixed from the pilot's 2nd
+    /// and 98th percentiles.
+    ranges: Option<[[f32; 2]; 2]>,
+}
+
+/// Grid axes: activity over hundreds of steps, and compressibility of the
+/// coarse field (structure vs texture).
+const AXES: [usize; 2] = [3, 4];
+
+struct Run {
+    dir: PathBuf,
+    arm: Arm,
+    proto: Protocol,
+    lab: Lab,
+    evals: std::fs::File,
+    archive: Archive,
+    genomes: HashMap<String, Genome>,
+    rng: u64,
+    count: u64,
+    disk_cap: u64,
+}
+
+fn cell_of(desc: &[f32], ranges: &[[f32; 2]; 2]) -> (usize, usize) {
+    let f = |v: f32, r: [f32; 2]| {
+        let t = (v - r[0]) / (r[1] - r[0]).max(1e-6);
+        (t.clamp(0.0, 0.9999) * GRID as f32) as usize
+    };
+    (f(desc[AXES[0]], ranges[0]), f(desc[AXES[1]], ranges[1]))
+}
+
+impl Run {
+    fn next_f32(&mut self) -> f32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    fn normal(&mut self) -> f32 {
+        let u1 = self.next_f32().max(1e-7);
+        let u2 = self.next_f32();
+        (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+    }
+
+    fn random_genome(&mut self) -> Genome {
+        let fam = self.arm.family();
+        let mut v: Vec<f32> = (0..Genome::dims(fam)).map(|_| self.next_f32()).collect();
+        self.arm.constrain(&mut v);
+        Genome::from_vec(fam, &v)
+    }
+
+    fn mutate(&mut self, g: &Genome) -> Genome {
+        let fam = self.arm.family();
+        let mut v = g.to_vec();
+        if self.next_f32() < 0.5 {
+            // Sparse, larger steps.
+            for x in v.iter_mut() {
+                if self.next_f32() < 0.08 {
+                    *x = (*x + 0.15 * self.normal()).clamp(0.0, 1.0);
+                }
+            }
+        } else {
+            // Dense, small steps.
+            for x in v.iter_mut() {
+                *x = (*x + 0.02 * self.normal()).clamp(0.0, 1.0);
+            }
+        }
+        self.arm.constrain(&mut v);
+        Genome::from_vec(fam, &v)
+    }
+
+    fn disk_used(&self) -> u64 {
+        fn walk(p: &Path) -> u64 {
+            std::fs::read_dir(p)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| {
+                    let m = e.metadata().unwrap();
+                    if m.is_dir() { walk(&e.path()) } else { m.len() }
+                })
+                .sum()
+        }
+        walk(&self.dir)
+    }
+
+    fn save_genome(&mut self, g: &Genome) -> String {
+        let h = g.hash();
+        if !self.genomes.contains_key(&h) {
+            let path = self.dir.join("genomes").join(format!("{h}.json"));
+            std::fs::write(path, serde_json::to_string(g).unwrap()).unwrap();
+            self.genomes.insert(h.clone(), g.clone());
+        }
+        h
+    }
+
+    fn evaluate(&mut self, g: &Genome, origin: &str, insert: bool) -> Result<Entry, String> {
+        let hash = self.save_genome(g);
+        let seed_index = self.count;
+        let seed = seed_for("main", seed_index);
+        self.count += 1;
+        let t = Instant::now();
+        let rollout = self.lab.rollout(g, seed, &self.proto)?;
+        let secs = t.elapsed().as_secs_f32();
+        let cell = match (&self.archive.ranges, rollout.metrics.blew_up) {
+            (Some(r), false) => Some(cell_of(&rollout.descriptor, r)),
+            _ => None,
+        };
+        let mut entry = Entry {
+            hash: hash.clone(),
+            seed_index,
+            seed,
+            origin: origin.into(),
+            score: rollout.score,
+            cell,
+            secs,
+            rollout,
+            replicate_score: None,
+        };
+        if insert && let Some((x, y)) = cell {
+            self.offer(format!("{x},{y}"), &hash, entry.score, seed, Some(g));
+        } else if !insert && entry.score > 0.2 && self.next_f32() < 0.1 {
+            // Random arm: keep a sample of decent thumbnails for comparison.
+            self.thumbnail(g, &hash, seed);
+        }
+        writeln!(self.evals, "{}", serde_json::to_string(&entry).unwrap()).unwrap();
+        entry.cell = cell;
+        Ok(entry)
+    }
+
+    /// Puts (hash, seed) in `key` if it beats the incumbent. With `g` set the
+    /// sim still holds that rollout's final state, so it's thumbnailed now;
+    /// otherwise it's re-run first.
+    fn offer(&mut self, key: String, hash: &str, score: f32, seed: u64, g: Option<&Genome>) {
+        let better = self.archive.cells.get(&key).is_none_or(|c| score > c.1);
+        if !better || score <= 0.0 {
+            return;
+        }
+        self.archive
+            .cells
+            .insert(key, (hash.to_string(), score, seed));
+        let g = match g {
+            Some(g) => g.clone(),
+            None => {
+                let g = self.genomes[hash].clone();
+                if self.lab.rollout(&g, seed, &self.proto).is_err() {
+                    return;
+                }
+                g
+            }
+        };
+        self.thumbnail(&g, hash, seed);
+    }
+
+    /// After the pilot: fix the grid ranges from the pilot's descriptors and
+    /// insert the pilot's candidates.
+    fn calibrate(&mut self) {
+        // (hash, seed, score, descriptor) of every finished evaluation.
+        let live: Vec<(String, u64, f32, Vec<f32>)> =
+            std::fs::read_to_string(self.dir.join("evals.jsonl"))
+                .unwrap()
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter(|v| v["metrics"]["blew_up"] == false)
+                .filter_map(|v| {
+                    Some((
+                        v["hash"].as_str()?.to_string(),
+                        v["seed"].as_u64()?,
+                        v["score"].as_f64()? as f32,
+                        serde_json::from_value(v["descriptor"].clone()).ok()?,
+                    ))
+                })
+                .collect();
+        if live.is_empty() {
+            eprintln!("calibrate: no finished evaluations parsed");
+            return;
+        }
+        let mut ranges = [[0f32; 2]; 2];
+        for (a, &axis) in AXES.iter().enumerate() {
+            let mut v: Vec<f32> = live.iter().map(|e| e.3[axis]).collect();
+            v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            let q = |p: f32| v[((v.len() - 1) as f32 * p) as usize];
+            ranges[a] = [q(0.02), q(0.98)];
+        }
+        eprintln!("calibrated grid ranges {ranges:?}");
+        self.archive.ranges = Some(ranges);
+        for (hash, seed, score, desc) in live {
+            let (x, y) = cell_of(&desc, &ranges);
+            self.offer(format!("{x},{y}"), &hash, score, seed, None);
+        }
+        self.save_archive();
+    }
+
+    fn thumbnail(&mut self, g: &Genome, hash: &str, seed: u64) {
+        let n = self.proto.n;
+        let rgba = self.lab.render(g, n);
+        let img = image::RgbaImage::from_raw(n, n, rgba).unwrap();
+        let small = image::imageops::resize(&img, 128, 128, image::imageops::FilterType::Triangle);
+        let path = self
+            .dir
+            .join("thumbs")
+            .join(format!("{hash}_{seed:016x}.png"));
+        small.save(path).unwrap();
+    }
+
+    fn save_archive(&self) {
+        let tmp = self.dir.join("archive.json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(&self.archive).unwrap()).unwrap();
+        std::fs::rename(tmp, self.dir.join("archive.json")).unwrap();
+    }
+
+    /// Mean score over 3 fresh seeds for each archive elite not yet replicated.
+    fn replicate(&mut self, done: &mut HashMap<String, f32>) -> Result<(), String> {
+        let elites: Vec<(String, String)> = self
+            .archive
+            .cells
+            .iter()
+            .filter(|(_, (h, _, _))| !done.contains_key(h))
+            .map(|(k, (h, _, _))| (k.clone(), h.clone()))
+            .collect();
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("replicates.jsonl"))
+            .unwrap();
+        for (key, h) in elites {
+            let g = self.genomes[&h].clone();
+            let mut scores = Vec::new();
+            for r in 0..3 {
+                let seed = seed_for(&format!("rep-{h}"), r);
+                scores.push(self.lab.rollout(&g, seed, &self.proto)?.score);
+            }
+            scores.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let mean = scores.iter().sum::<f32>() / 3.0;
+            // Keep the lower of the original and the replicate mean: a lucky
+            // seed shouldn't hold a cell.
+            if let Some(cell) = self.archive.cells.get_mut(&key) {
+                cell.1 = cell.1.min(mean);
+            }
+            done.insert(h.clone(), mean);
+            writeln!(
+                f,
+                "{}",
+                serde_json::json!({"hash": h, "cell": key, "scores": scores, "mean": mean})
+            )
+            .unwrap();
+        }
+        Ok(())
+    }
+}
+
+fn arg<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("replay") {
+        return replay(&args[1..]);
+    }
+    let dir = PathBuf::from(args.first().expect("usage: search <dir> <arm> ..."));
+    let arm = match args.get(1).map(String::as_str) {
+        Some("vanilla") => Arm::Vanilla,
+        Some("multi") => Arm::Multi,
+        Some("forces") => Arm::Forces,
+        other => panic!("unknown arm {other:?}"),
+    };
+    let random_only = args.iter().any(|a| a == "--random");
+    let hours: f32 = arg(&args, "--hours", 1.0);
+    let pilot: u64 = arg(&args, "--pilot", 300);
+    let proto = Protocol {
+        n: arg(&args, "--n", 256),
+        steps: arg(&args, "--steps", 1500),
+        checkpoints: 6,
+        blocks: 4,
+    };
+    let disk_cap = (arg::<f32>(&args, "--disk-gb", 3.0) * 1e9) as u64;
+    for sub in ["genomes", "thumbs"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    std::fs::write(
+        dir.join("run.json"),
+        serde_json::json!({
+            "args": args,
+            "git": std::process::Command::new("git").args(["rev-parse", "HEAD"]).output().ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()),
+            "protocol": proto,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Resume: reload genomes, archive and the evaluation count.
+    let mut genomes = HashMap::new();
+    for e in std::fs::read_dir(dir.join("genomes")).unwrap().flatten() {
+        if let Ok(g) = serde_json::from_str::<Genome>(&std::fs::read_to_string(e.path()).unwrap()) {
+            genomes.insert(g.hash(), g);
+        }
+    }
+    let archive: Archive = std::fs::read_to_string(dir.join("archive.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let count = std::fs::File::open(dir.join("evals.jsonl"))
+        .map(|f| std::io::BufReader::new(f).lines().count() as u64)
+        .unwrap_or(0);
+    let evals = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("evals.jsonl"))
+        .unwrap();
+    let lab = Lab::new().expect("gpu");
+    let mut run = Run {
+        rng: 0x1234_5678_9abc_def0 ^ count.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (arm as u64),
+        dir: dir.clone(),
+        arm,
+        proto,
+        lab,
+        evals,
+        archive,
+        genomes,
+        count,
+        disk_cap,
+    };
+    eprintln!(
+        "{}: arm {:?} on {}, resuming at {} evals, {} cells",
+        dir.display(),
+        args[1],
+        run.lab.adapter(),
+        run.count,
+        run.archive.cells.len()
+    );
+
+    let start = Instant::now();
+    let deadline = hours * 3600.0;
+    let mut replicated = HashMap::new();
+    let mut last_report = Instant::now();
+    let mut since = 0u64;
+    let mut best = 0f32;
+    while start.elapsed().as_secs_f32() < deadline {
+        if !random_only && run.archive.ranges.is_none() && run.count >= pilot {
+            run.calibrate();
+        }
+        let (g, origin) = if random_only
+            || run.archive.ranges.is_none()
+            || run.archive.cells.is_empty()
+            || run.next_f32() < 0.1
+        {
+            (run.random_genome(), "random")
+        } else {
+            let keys: Vec<String> = run.archive.cells.keys().cloned().collect();
+            let pick = keys[(run.next_f32() * keys.len() as f32) as usize % keys.len()].clone();
+            let parent = run.genomes[&run.archive.cells[&pick].0].clone();
+            (run.mutate(&parent), "mutant")
+        };
+        match run.evaluate(&g, origin, !random_only) {
+            Ok(e) => {
+                best = best.max(e.score);
+                since += 1;
+            }
+            Err(err) => eprintln!("eval failed: {err}"),
+        }
+        if !random_only && run.count.is_multiple_of(500) && run.count >= pilot {
+            if let Err(e) = run.replicate(&mut replicated) {
+                eprintln!("replicate failed: {e}");
+            }
+            run.save_archive();
+        }
+        if last_report.elapsed().as_secs() >= 60 {
+            run.save_archive();
+            let used = run.disk_used();
+            eprintln!(
+                "[{:.2}h] {} evals ({:.1}/s), {} cells, best {:.3}, {:.2} GB",
+                start.elapsed().as_secs_f32() / 3600.0,
+                run.count,
+                since as f32 / last_report.elapsed().as_secs_f32(),
+                run.archive.cells.len(),
+                best,
+                used as f64 / 1e9
+            );
+            since = 0;
+            last_report = Instant::now();
+            if used > run.disk_cap {
+                eprintln!("disk cap reached; stopping");
+                break;
+            }
+        }
+    }
+    run.save_archive();
+}
+
+/// search replay <dir> <hash> <seed-hex> <out.png> [steps] [n]
+fn replay(args: &[String]) {
+    let dir = PathBuf::from(&args[0]);
+    let hash = &args[1];
+    let seed = u64::from_str_radix(&args[2], 16).unwrap();
+    let out = &args[3];
+    let g: Genome = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("genomes").join(format!("{hash}.json"))).unwrap(),
+    )
+    .unwrap();
+    let mut proto: Protocol = serde_json::from_value(
+        serde_json::from_str::<serde_json::Value>(
+            &std::fs::read_to_string(dir.join("run.json")).unwrap(),
+        )
+        .unwrap()["protocol"]
+            .clone(),
+    )
+    .unwrap();
+    if let Some(s) = args.get(4).and_then(|v| v.parse().ok()) {
+        proto.steps = s;
+    }
+    if let Some(n) = args.get(5).and_then(|v| v.parse().ok()) {
+        proto.n = n;
+    }
+    let mut lab = Lab::new().unwrap();
+    let r = lab.rollout(&g, seed, &proto).unwrap();
+    let rgba = lab.render(&g, proto.n);
+    image::save_buffer(out, &rgba, proto.n, proto.n, image::ColorType::Rgba8).unwrap();
+    println!("{}", serde_json::to_string(&r).unwrap());
+}

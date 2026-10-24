@@ -56,6 +56,33 @@ pub struct Metrics {
     pub turnover: f32,
     /// Centroid speed of mass relative to its start, cells per 1000 steps (net drift).
     pub drift: f32,
+    /// 1 - relative change over the last 20 steps: high for coherent bodies
+    /// (even moving ones), low for churn.
+    #[serde(default)]
+    pub coherence: f32,
+}
+
+/// Side of the coarse field metrics run on: creature scale, not pixel scale.
+pub const COARSE: usize = 64;
+
+fn downsample(t: &[f32], n: usize, side: usize) -> Vec<f32> {
+    let f = (n / side).max(1);
+    let side = n / f;
+    let mut out = vec![0f32; side * side];
+    for y in 0..n {
+        for x in 0..n {
+            out[(y / f) * side + x / f] += t[y * n + x];
+        }
+    }
+    let inv = 1.0 / (f * f) as f32;
+    out.iter_mut().for_each(|v| *v *= inv);
+    out
+}
+
+fn rel_change(a: &[f32], b: &[f32]) -> f32 {
+    let d: f64 = a.iter().zip(b).map(|(x, y)| (x - y).abs() as f64).sum();
+    let m: f64 = a.iter().map(|&x| x as f64).sum();
+    (d / m.max(1e-12)) as f32
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -134,7 +161,16 @@ impl Lab {
         let s = self.sim_for(g, n)?;
         s.reseed(seed);
         s.steps_per_submission = Some(64);
-        s.seed_full(seed);
+        if g.fill >= 0.999 {
+            s.seed_full(seed);
+        } else {
+            // Random squares of side n/8: `fill` of the area, as a count.
+            let size = (n / 8).max(4);
+            let count = ((g.fill * (n * n) as f32) / (size * size) as f32)
+                .round()
+                .max(1.0) as u32;
+            s.seed_scatter(seed, count, size);
+        }
         if g.family == Family::Multi {
             s.seed_p_blocks(seed, proto.blocks);
         } else {
@@ -154,19 +190,33 @@ impl Lab {
         let mut p_mid = None;
         let mut p_end = None;
         let mut blew_up = false;
-        for c in 0..proto.checkpoints {
-            s.step(every);
-            let m = s.read_mass();
-            if m.iter().any(|v| !v.is_finite()) {
-                blew_up = true;
-                break;
-            }
+        let mut coherence = 0.0;
+        let total_of = |m: &[f32]| {
             let mut t = vec![0f32; nn];
             for ch in 0..channels {
                 for i in 0..nn {
                     t[i] += m[ch * nn + i];
                 }
             }
+            t
+        };
+        for c in 0..proto.checkpoints {
+            let last = c == proto.checkpoints - 1;
+            if last && every > 20 {
+                s.step(every - 20);
+                let before = downsample(&total_of(&s.read_mass()), n as usize, COARSE);
+                s.step(20);
+                let after = downsample(&total_of(&s.read_mass()), n as usize, COARSE);
+                coherence = 1.0 - rel_change(&before, &after);
+            } else {
+                s.step(every);
+            }
+            let m = s.read_mass();
+            if m.iter().any(|v| !v.is_finite()) {
+                blew_up = true;
+                break;
+            }
+            let t = total_of(&m);
             if g.family == Family::Multi
                 && (c == proto.checkpoints / 2 || c == proto.checkpoints - 1)
             {
@@ -177,7 +227,7 @@ impl Lab {
                     p_mid = Some(bins);
                 }
             }
-            totals.push(t);
+            totals.push(downsample(&t, n as usize, COARSE));
         }
         let metrics = if blew_up || totals.is_empty() {
             Metrics {
@@ -185,7 +235,10 @@ impl Lab {
                 ..Default::default()
             }
         } else {
-            measure(&totals, n as usize, p_mid.as_ref(), p_end.as_ref(), every)
+            let side = (n as usize / (n as usize / COARSE).max(1)).max(1);
+            let mut m = measure(&totals, side, p_mid.as_ref(), p_end.as_ref(), every);
+            m.coherence = coherence;
+            m
         };
         let descriptor = descriptor(&metrics);
         let score = lifelike(&metrics, g.family);
@@ -337,6 +390,8 @@ fn measure(
     let wrap = |d: f64| {
         (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
     };
+    // In coarse cells; the caller's grid is n_fine = n * factor, but drift is
+    // compared across rules at one grid size, so coarse units are fine.
     let dist = (wrap(a1 - a0).hypot(wrap(b1 - b0))) / std::f64::consts::TAU * n as f64;
     let span = ((totals.len() - start.max(1) + 1) as u32 * every) as f64;
     let drift = (dist / span.max(1.0) * 1000.0) as f32;
@@ -353,6 +408,7 @@ fn measure(
         species,
         turnover,
         drift,
+        coherence: 0.0,
     }
 }
 
@@ -424,6 +480,7 @@ fn components(t: &[f32], n: usize, thr: f32) -> (u32, f32) {
 
 pub fn descriptor(m: &Metrics) -> Vec<f32> {
     vec![
+        m.coherence.clamp(0.0, 1.0),
         m.cv.min(5.0) / 5.0,
         m.occupancy90,
         (m.activity.max(1e-5).log10() + 5.0) / 5.0,
@@ -457,11 +514,19 @@ pub fn lifelike(m: &Metrics, family: Family) -> f32 {
             1.0
         }
     };
-    let structured = band(m.cv, 0.8, 6.0);
-    let concentrated = band(m.occupancy90, 0.03, 0.4);
-    let alive = band(m.activity, 0.02, 0.6);
-    let bodies = ((m.components as f32).min(30.0) / 6.0).min(1.0);
-    let mut s = structured * concentrated * alive * (0.3 + 0.7 * bodies);
+    // On the 64^2 coarse field: patchy at creature scale, mass concentrated
+    // into part of the world, changing over hundreds of steps but coherent
+    // over 20, and in several discrete bodies of non-trivial size.
+    let structured = band(m.cv, 0.7, 8.0);
+    let concentrated = band(m.occupancy90, 0.02, 0.5);
+    let alive = band(m.activity, 0.05, 3.0);
+    let coherent = ((m.coherence - 0.5) / 0.4).clamp(0.0, 1.0);
+    let bodies = if m.components == 0 {
+        0.0
+    } else {
+        band(m.components as f32, 3.0, 60.0) * band(m.component_median, 4.0, 400.0)
+    };
+    let mut s = structured * concentrated * alive * coherent * (0.2 + 0.8 * bodies);
     if family == Family::Multi {
         let sp = ((m.species - 1.0) / 3.0).clamp(0.0, 1.0);
         s *= 0.4 + 0.4 * sp + 0.2 * m.turnover.clamp(0.0, 1.0);
