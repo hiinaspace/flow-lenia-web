@@ -22,7 +22,9 @@ Next: directed rule search.
   in `shaders/`: `conv` (load + spectral multiply), `fft` (shared-memory
   radix-2, one line per workgroup), `growth`, `flow`, `transport` (gather
   reintegration tracking; `transport_mix` also samples P), `mutate`; plus
-  `brush` and `render`. Shaders load from `crates/sim/shaders/` at runtime
+  `brush`, `stamp` and `render`; `particles` is an alternative transport
+  (`Sim::particles = Some(k)`): genome-carrying particles that resample to
+  cell centres every k steps. Shaders load from `crates/sim/shaders/` at runtime
   for hot reload, with embedded fallbacks. `src/rule.rs` holds rules,
   kernels, wiring and model configs.
 - `crates/viewer`: eframe/egui window. Play/step, steps per frame, brush,
@@ -44,6 +46,7 @@ Next: directed rule search.
   writes every culture, emitters included, to
   `~/.local/share/flow-lenia/palettes/<name>/`; Load adds a saved palette's
   cultures. State is raw f32, so a 512² culture is ~20 MB.
+- `crates/search`: rule/model search, census, assays and export (see Search).
 - `tools/golden`: uv project that dumps reference states from
   Thomick/FlowLenia (CPU JAX, pinned to the reference's 2024 versions) into
   `crates/sim/tests/golden/`, plus each case's float64 self-divergence.
@@ -62,6 +65,34 @@ shows its error in the side panel and the previous pipelines keep running.
 On NixOS (sayu): `nix-shell --run 'cargo run --release -p viewer'`.
 `shell.nix` puts `/run/opengl-driver/lib` on the library path; without it
 wgpu silently falls back to llvmpipe on the CPU.
+
+## Search
+
+`crates/search` searches over rules and model switches. A genome is a model family (vanilla C=1, or multispecies C=3 with per-cell P), the global rule, an initial-fill fraction, dt, θ_A, mixing β, mutation rate, and switch genes for momentum, gravity and pull. It maps to and from [0, 1]^d. Every evaluation is (genome hash, seed). Episodes are reproducible: `Sim::reseed` keys both RNGs, and chunking doesn't change trajectories.
+
+- **Metrics** run on a 64² coarse field (creature scale):
+  - coefficient of variation;
+  - share of cells holding 90% of the mass;
+  - activity over hundreds of steps, and coherence over the last 20;
+  - compressibility;
+  - bodies, and their median size;
+  - effective species and genome-bin turnover (multispecies).
+
+  The lifelike score gates on these. `--objective evo` adds a species × turnover reward.
+- **Arms**: `search <dir> <vanilla|multi|forces> [--random] [--particles K] [--objective evo] [--seed-from <dir>] [--hours H] [--n N] [--steps S] [--pilot P] [--disk-gb G]`.
+  - Each arm runs a random pilot.
+  - It then fixes a 20×20 MAP-Elites grid (activity × compressibility) from the pilot's percentiles.
+  - It mutates elites, replicating them on 3 fresh seeds and keeping the lower score.
+  - Ties replace the incumbent half the time (neutral drift).
+  - Thumbnails are saved for insertions only, and the run stops at the disk cap.
+  - `--random` is the same-budget control.
+  - The output goes in `evals.jsonl`, `archive.json`, `replicates.jsonl`, `genomes/` and `thumbs/`, and a restarted arm resumes from them.
+- **Tools**: `search replay`, `export` (GIFs + a palette loadable with `viewer --load NAME`), `assay` (long-run evolution timelapse with species / novelty / turnover curves), `census` (Catagolue-style body codes: S static, P pulsing, G glider, Z unsettled, with symmetry order, mass and size bins), and `dispstat`.
+- **`tools/night/`**:
+  - `overnight.sh` supervises an arm. It adopts or restarts it, and kills it after a 15-minute stall.
+  - `sheet.py` makes contact sheets.
+  - `gallery.py` builds a one-page gallery. With `--fm` it picks visually diverse elites using DINOv2 (`tools/fm`, needs `LD_LIBRARY_PATH=/run/opengl-driver/lib`).
+- **Throughput** on the 4090 (multispecies, 256², 1500 steps, metrics included): ~2.8 evaluations/s for one process. Several processes share the GPU without much total gain.
 
 ## Checks
 
@@ -86,6 +117,8 @@ cargo run --release -p viewer -- --probe out.png 1500 full torus multi:1
   separately; a mutation gradient of 1 spares the centre; sinks drain only
   their channels; a painted mutation field steers beams; stamps wrap and
   snapshots round-trip.
+- `particles`: particle transport resampled every step matches grid
+  transport (20 steps, both borders); long-lived particles conserve mass.
 - `mixing`: gene values are selected, never blended; reference softmax with
   no mass is uniform over the window; beam mutation shifts one square.
 - `mass`: relative drift over 10k steps at 512² (gate 1e-4).
