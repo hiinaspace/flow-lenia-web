@@ -258,7 +258,11 @@ impl App {
         } else {
             0.0
         };
-        ui.monospace(format!("drift since seed/stroke {drift:+.2e}"));
+        if self.stroke.is_some() {
+            ui.monospace("drift: painting…");
+        } else {
+            ui.monospace(format!("drift since seed/stroke {drift:+.2e}"));
+        }
         if let Some(d) = self.last_stroke_delta {
             ui.monospace(format!("last stroke {d:+.4}"));
         }
@@ -327,6 +331,12 @@ impl App {
 }
 
 impl eframe::App for App {
+    // Runs even while the window is hidden or occluded (the watcher requests a
+    // repaint), so saves made with an editor in front still reload.
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_shader_changes();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let now = Instant::now();
@@ -334,7 +344,6 @@ impl eframe::App for App {
         self.last_frame = now;
         self.frame += 1;
 
-        self.poll_shader_changes();
         self.handle_keys(&ctx);
         if let Some(mut probe) = self.probe.take() {
             probe.drive(self, &ctx, dt);
