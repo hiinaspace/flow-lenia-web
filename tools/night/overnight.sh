@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 # Supervises one search arm until the deadline (epoch seconds): adopts an
 # already-running search for the same directory, restarts on crash, and
-# kills a run whose evals.jsonl and replicates.jsonl have both been quiet for
-# 15 minutes (elite replication writes only the latter).
+# kills a run whose evals.jsonl, replicates.jsonl and heartbeat have all been quiet for
+# 15 minutes (elite replication writes only the latter; calibration and
+# replication also touch heartbeat). Each (re)start gets a fresh 15 minutes.
 set -u
 bin=$1; dir=$2; arm=$3; deadline=$4; shift 4
 mkdir -p "$dir"
 newest() {
   local t=0 f m
-  for f in "$dir/evals.jsonl" "$dir/replicates.jsonl"; do
+  for f in "$dir/evals.jsonl" "$dir/replicates.jsonl" "$dir/heartbeat"; do
     [ -f "$f" ] && m=$(stat -c %Y "$f") && [ "$m" -gt "$t" ] && t=$m
   done
+  # A process gets the full grace period from its own start.
+  [ "${started:-0}" -gt "$t" ] && t=$started
   echo "$t"
 }
 while [ "$(date +%s)" -lt "$deadline" ]; do
+  started=$(date +%s)
   pid=$(ps -eo pid,args | awk -v d="$dir" '$2 ~ /search/ && $3 == d {print $1; exit}')
   if [ -z "$pid" ]; then
     left=$(( deadline - $(date +%s) ))

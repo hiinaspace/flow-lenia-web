@@ -200,7 +200,13 @@ impl Run {
     /// Puts (hash, seed) in `key` if it beats the incumbent. With `g` set the
     /// sim still holds that rollout's final state, so it's thumbnailed now;
     /// otherwise it's re-run first.
+    /// Liveness for the supervisor during phases that write no evaluations.
+    fn heartbeat(&self) {
+        let _ = std::fs::write(self.dir.join("heartbeat"), b"");
+    }
+
     fn offer(&mut self, key: String, hash: &str, score: f32, seed: u64, g: Option<&Genome>) {
+        self.heartbeat();
         // Ties win half the time: neutral drift keeps a saturated cell
         // exploring instead of freezing on its first occupant.
         let coin = self.next_f32() < 0.5;
@@ -302,6 +308,7 @@ impl Run {
         for (key, h) in elites {
             let g = self.genomes[&h].clone();
             let mut scores = Vec::new();
+            self.heartbeat();
             for r in 0..3 {
                 let seed = seed_for(&format!("rep-{h}"), r);
                 scores.push(self.lab.rollout(&g, seed, &self.proto)?.score);
