@@ -1,23 +1,39 @@
 #!/usr/bin/env bash
-# Supervises one search arm: restarts on crash or a 10-minute stall in
-# evals.jsonl, until the deadline (epoch seconds).
+# Supervises one search arm until the deadline (epoch seconds): adopts an
+# already-running search for the same directory, restarts on crash, and
+# kills a run whose evals.jsonl and replicates.jsonl have both been quiet for
+# 15 minutes (elite replication writes only the latter).
 set -u
 bin=$1; dir=$2; arm=$3; deadline=$4; shift 4
 mkdir -p "$dir"
+newest() {
+  local t=0 f m
+  for f in "$dir/evals.jsonl" "$dir/replicates.jsonl"; do
+    [ -f "$f" ] && m=$(stat -c %Y "$f") && [ "$m" -gt "$t" ] && t=$m
+  done
+  echo "$t"
+}
 while [ "$(date +%s)" -lt "$deadline" ]; do
-  left=$(( deadline - $(date +%s) ))
-  hours=$(python3 -c "print(max(0.01, $left/3600))")
-  "$bin" "$dir" "$arm" --hours "$hours" "$@" >>"$dir/log.txt" 2>&1 &
-  pid=$!
-  while kill -0 $pid 2>/dev/null; do
+  pid=$(ps -eo pid,args | awk -v d="$dir" '$2 ~ /search/ && $3 == d {print $1; exit}')
+  if [ -z "$pid" ]; then
+    left=$(( deadline - $(date +%s) ))
+    hours=$(python3 -c "print(max(0.01, $left/3600))")
+    "$bin" "$dir" "$arm" --hours "$hours" "$@" >>"$dir/log.txt" 2>&1 &
+    pid=$!
+    echo "$(date) started $pid" >>"$dir/log.txt"
+  else
+    echo "$(date) adopted $pid" >>"$dir/log.txt"
+  fi
+  while kill -0 "$pid" 2>/dev/null; do
     sleep 60
-    if [ -f "$dir/evals.jsonl" ] && [ $(( $(date +%s) - $(stat -c %Y "$dir/evals.jsonl") )) -gt 600 ]; then
+    if [ $(( $(date +%s) - $(newest) )) -gt 900 ]; then
       echo "$(date) stalled; killing $pid" >>"$dir/log.txt"
-      kill -9 $pid
+      kill -9 "$pid"
     fi
   done
-  wait $pid; code=$?
-  echo "$(date) exited $code" >>"$dir/log.txt"
-  [ $code -eq 0 ] && break
+  echo "$(date) $pid ended" >>"$dir/log.txt"
+  # A clean finish (deadline reached) leaves nothing to restart.
+  [ "$(date +%s)" -ge "$deadline" ] && break
+  tail -1 "$dir/log.txt" | grep -q "disk cap" && break
   sleep 10
 done
