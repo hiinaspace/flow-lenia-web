@@ -430,7 +430,14 @@ fn main() {
 
     let start = Instant::now();
     let deadline = hours * 3600.0;
-    let mut replicated = HashMap::new();
+    // Elites already replicated in an earlier run of this arm.
+    let mut replicated: HashMap<String, f32> =
+        std::fs::read_to_string(dir.join("replicates.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|v| Some((v["hash"].as_str()?.to_string(), v["mean"].as_f64()? as f32)))
+            .collect();
     let mut last_report = Instant::now();
     let mut since = 0u64;
     let mut best = 0f32;
