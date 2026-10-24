@@ -145,13 +145,18 @@ fn transport_mix(@builtin(global_invocation_id) g: vec3u) {
         next[c * nn + cell] = sunk(c, cell, acc[c]);
         if (p.momentum == 1u) { store_vel(c, cell, mom[c], acc[c]); }
     }
+    // weight[] becomes the running sum (the CDF), accumulated in the same
+    // order as a linear scan would, so the binary search below picks exactly
+    // the source the scan would.
     var total = 0.0;
     for (var q = 0u; q < slot; q++) {
+        var w = weight[q];
         if (p.mix_proportional == 0u) {
             // Shifted by the max so large beta can't overflow.
-            weight[q] = exp(p.mix_beta * (weight[q] - top));
+            w = exp(p.mix_beta * (w - top));
         }
-        total += weight[q];
+        total += w;
+        weight[q] = total;
     }
     if (total == 0.0) {
         // Proportional with nothing arriving: keep this cell's own P.
@@ -163,12 +168,14 @@ fn transport_mix(@builtin(global_invocation_id) g: vec3u) {
     let side = u32(2 * p.dd + 1);
     for (var gene = 0u; gene < p.k; gene++) {
         let r = uniform01(cell, gene) * total;
-        var cum = 0.0;
-        var pick = slot - 1u;
-        for (var q = 0u; q < slot; q++) {
-            cum += weight[q];
-            if (r < cum) { pick = q; break; }
+        // First q with r < cdf[q]; slot - 1 if none (r rounding up to total).
+        var lo = 0u;
+        var hi = slot - 1u;
+        while (lo < hi) {
+            let mid = (lo + hi) / 2u;
+            if (r < weight[mid]) { hi = mid; } else { lo = mid + 1u; }
         }
+        let pick = lo;
         let di = i32(pick / side) - p.dd;
         let dj = i32(pick % side) - p.dd;
         let s = u32(source(i, j, di, dj, true));
