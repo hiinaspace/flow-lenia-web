@@ -32,6 +32,9 @@ pub struct SavedCulture {
     pub color_scale: f32,
     #[serde(default)]
     pub emitters: Vec<SavedEmitter>,
+    /// Particle transport resample interval, if on.
+    #[serde(default)]
+    pub particles: Option<u32>,
 }
 
 /// An emitter, with its source culture as an index into the palette.

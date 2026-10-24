@@ -615,6 +615,7 @@ fn export(args: &[String]) {
             "render_mode": render_mode,
             "color_scale": 1.0,
             "emitters": [],
+            "particles": proto.particles,
         }));
         index.push(serde_json::json!({
             "label": pick.label, "hash": pick.hash, "seed": pick.seed,

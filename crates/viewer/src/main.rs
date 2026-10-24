@@ -647,6 +647,22 @@ impl App {
             );
         }
         ui.checkbox(&mut self.show_field, "show painted field");
+        let mut on = self.env.sim.particles.is_some();
+        let mut every = self.env.sim.particles.unwrap_or(64);
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut on, "particles").on_hover_text(
+                "move mass as particles that carry their own genome; they snap back to cell \
+                     centres every k steps (k = 1 is ordinary grid Flow-Lenia)",
+            );
+            if on {
+                ui.add(
+                    egui::Slider::new(&mut every, 1..=512)
+                        .logarithmic(true)
+                        .text("resample k"),
+                );
+            }
+        });
+        self.env.sim.particles = on.then_some(every);
         ui.separator();
 
         let mut model = self.env.model;
@@ -939,6 +955,7 @@ impl App {
         sim.mutation = base.sim.mutation;
         sim.render_mode = base.sim.render_mode;
         sim.color_scale = base.sim.color_scale;
+        sim.particles = base.sim.particles;
         let tex = register(&self.rs, &sim);
         let id = self.next_id;
         self.next_id += 1;
@@ -1079,6 +1096,7 @@ impl App {
                 mutation: e.sim.mutation,
                 render_mode: e.sim.render_mode,
                 color_scale: e.sim.color_scale,
+                particles: e.sim.particles,
                 emitters: e
                     .emitters
                     .iter()
@@ -1146,6 +1164,7 @@ impl App {
             sim.mutation = c.mutation;
             sim.render_mode = c.render_mode;
             sim.color_scale = c.color_scale;
+            sim.particles = c.particles;
             let tex = register(&self.rs, &sim);
             let mass = sim.total_mass();
             let id = self.next_id;
