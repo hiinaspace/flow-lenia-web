@@ -251,7 +251,7 @@ impl App {
                     format!("random #{}", self.rule_seed),
                     Seed::Full,
                     Mutation { p: 0.05, size: 10 },
-                    RenderMode::Species,
+                    RenderMode::SpeciesPca,
                 )
             }
         };
@@ -416,9 +416,17 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("show");
             ui.radio_value(&mut self.sim.render_mode, RenderMode::Mass, "mass");
-            ui.radio_value(&mut self.sim.render_mode, RenderMode::Channels, "channels");
+            ui.radio_value(&mut self.sim.render_mode, RenderMode::Channels, "rgb")
+                .on_hover_text("channels straight to R, G, B (the reference's colouring)");
+            ui.radio_value(&mut self.sim.render_mode, RenderMode::Oklab, "channels")
+                .on_hover_text("channels mixed in Oklab by mass; lightness is total mass");
             if self.model == Model::Multispecies {
-                ui.radio_value(&mut self.sim.render_mode, RenderMode::Species, "species");
+                ui.radio_value(&mut self.sim.render_mode, RenderMode::SpeciesPca, "species")
+                    .on_hover_text(
+                        "colour from P's top three principal axes; lightness is total mass",
+                    );
+                ui.radio_value(&mut self.sim.render_mode, RenderMode::Species, "hue")
+                    .on_hover_text("hue from sum(P) mod 1 (the reference's colouring)");
             }
         });
         ui.separator();

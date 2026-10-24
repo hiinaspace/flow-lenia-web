@@ -1,12 +1,14 @@
 //! Headless run to PNG, for agent checks and rule surveys (no window needed).
 //!
-//! cargo run --release -p sim --example snapshot -- OUT.png [steps] [model] [seed] [wall|torus] [n] [mixing]
+//! cargo run --release -p sim --example snapshot -- OUT.png [steps] [model] [seed] [wall|torus] [n] [mixing] [render]
 //!
 //! model: `ref` (vanilla C = 1, reference rule s1111), `<N>` (vanilla C = 1,
 //! random rule N), or `multi:<N>` (multispecies: C = 3, k = 15, embedded P,
 //! beam mutation p 0.05 size 10, random rule N).
 //! seed: `patch`, `scatter`, or `meta` (full-map random mass, 8 x 8 P blocks).
 //! mixing (multispecies): `prop` (proportional to mass) or `soft<beta>`.
+//! render: `mass`, `rgb`, `channels` (Oklab), `species` (PCA of P), or `hue`;
+//! default `species` for multispecies, else `mass`.
 
 use sim::{Border, Config, Mixing, Mutation, RenderMode, Rule, Sim};
 
@@ -66,7 +68,15 @@ fn main() {
     }
     if embed {
         sim.mutation = Mutation { p: 0.05, size: 10 };
-        sim.render_mode = RenderMode::Species;
+        sim.render_mode = RenderMode::SpeciesPca;
+    }
+    match arg(7) {
+        Some("mass") => sim.render_mode = RenderMode::Mass,
+        Some("rgb") => sim.render_mode = RenderMode::Channels,
+        Some("channels") => sim.render_mode = RenderMode::Oklab,
+        Some("species") => sim.render_mode = RenderMode::SpeciesPca,
+        Some("hue") => sim.render_mode = RenderMode::Species,
+        _ => {}
     }
     let m0 = sim.total_mass();
     let start = std::time::Instant::now();

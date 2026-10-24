@@ -28,7 +28,8 @@ Next: directed rule search.
 - `crates/viewer`: eframe/egui window. Play/step, steps per frame, brush,
   model (vanilla / multispecies), rules (reference or random), wall/torus,
   dt, θ_A, mixing β, mutation, seeds (patch, scatter, full map, species
-  blocks), render (mass, channels, species), live total mass, shader hot
+  blocks), render (mass; channels as raw RGB or mixed in Oklab; species by
+  PCA of P or the reference hue), live total mass, shader hot
   reload. `--size N` picks the grid.
 - `tools/golden`: uv project that dumps reference states from
   Thomick/FlowLenia (CPU JAX, pinned to the reference's 2024 versions) into
@@ -63,6 +64,9 @@ cargo run --release -p viewer -- --probe out.png 1500 full torus multi:1
   and parameter embedding. Trajectory bounds scale with how far the
   reference's own float64 rerun drifts from its f32 run at that step; the
   3-channel rules are chaotic enough that neither is predictable by step 50.
+- `colour`: Oklab channel mixing (pure channel saturated, equal parts grey,
+  lightness tracks mass); PCA species colouring separates species, holds
+  still across frames, and stays grey for a monoculture.
 - `mixing`: gene values are selected, never blended; reference softmax with
   no mass is uniform over the window; beam mutation shifts one square.
 - `mass`: relative drift over 10k steps at 512² (gate 1e-4).

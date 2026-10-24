@@ -46,6 +46,8 @@ pub const MAX_N: u32 = 2048;
 pub const MAX_CHANNELS: usize = 4;
 pub const MAX_KERNELS: usize = 32;
 pub const MAX_DD: i32 = 5;
+/// render.wgsl's `Pca`: mean and three axes over MAX_KERNELS genes, plus sd.
+const PCA_BYTES: u64 = (MAX_KERNELS as u64 * 4 + 4) * 4;
 /// Per-step uniform entries (one per step in a submission), 256-byte aligned
 /// for dynamic offsets.
 const STEP_STRIDE: u64 = 256;
@@ -75,6 +77,11 @@ pub enum RenderMode {
     Channels = 1,
     /// Hue from the cell's P (species), brightness from total mass.
     Species = 2,
+    /// Channels mixed in Oklab by mass, lightness from total mass.
+    Oklab = 3,
+    /// Colour from P's top principal axes (species), lightness from total
+    /// mass.
+    SpeciesPca = 4,
 }
 
 struct Pipelines {
@@ -88,6 +95,7 @@ struct Pipelines {
     mutate: wgpu::ComputePipeline,
     brush: wgpu::ComputePipeline,
     render: wgpu::ComputePipeline,
+    pca_stats: wgpu::ComputePipeline,
 }
 
 struct Layouts {
@@ -111,6 +119,8 @@ struct ModelBufs {
     kp: wgpu::Buffer,
     u: wgpu::Buffer,
     disp: wgpu::Buffer,
+    /// Principal axes of P for `RenderMode::SpeciesPca`, kept across frames.
+    pca: wgpu::Buffer,
 }
 
 /// Bind groups. `[m]` indexes the current mass buffer, `[q]` the current P.
@@ -281,7 +291,7 @@ impl Sim {
             mutation: Mutation::default(),
             color_scale: 1.0,
             render_mode: if cfg.embed {
-                RenderMode::Species
+                RenderMode::SpeciesPca
             } else {
                 RenderMode::Mass
             },
@@ -586,7 +596,20 @@ impl Sim {
         ];
         self.queue
             .write_buffer(&self.render_params, 0, &u32_bytes(&words));
-        self.dispatch_one(&self.pipes.render, &self.groups.render[self.cur][self.pcur]);
+        let group = &self.groups.render[self.cur][self.pcur];
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_bind_group(0, group, &[]);
+            if self.render_mode == RenderMode::SpeciesPca {
+                pass.set_pipeline(&self.pipes.pca_stats);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            let (gx, gy) = self.groups2d();
+            pass.set_pipeline(&self.pipes.render);
+            pass.dispatch_workgroups(gx, gy, 1);
+        }
+        self.queue.submit([enc.finish()]);
     }
 
     fn dispatch_one(&self, pipe: &wgpu::ComputePipeline, group: &wgpu::BindGroup) {
@@ -887,6 +910,7 @@ fn alloc_model(device: &wgpu::Device, n: u32, channels: usize, k: usize) -> Mode
         kp: storage_buffer(device, "kp", k * 16),
         u: storage_buffer(device, "u", c * nn * 4),
         disp: storage_buffer(device, "disp", c * nn * 16),
+        pca: storage_buffer(device, "pca", PCA_BYTES),
     }
 }
 
@@ -962,7 +986,7 @@ fn make_layouts(device: &wgpu::Device) -> Layouts {
         transport: layout("transport", &[uni, step, ro, rw, ro, rw]),
         mutate: layout("mutate", &[uni, step, rw]),
         brush: layout("brush", &[uni, rw]),
-        render: layout("render", &[uni, ro, ro, tex]),
+        render: layout("render", &[uni, ro, ro, tex, rw]),
     }
 }
 
@@ -1063,6 +1087,7 @@ fn make_groups(device: &wgpu::Device, l: &Layouts, s: &Shared, b: &ModelBufs) ->
                         whole(&b.mass[m]),
                         whole(&b.p[q]),
                         wgpu::BindingResource::TextureView(s.texture_view),
+                        whole(&b.pca),
                     ],
                 )
             })
@@ -1129,6 +1154,7 @@ fn build_pipelines(
         Ok(build(name, layout, &["main"])?.remove(0))
     };
     let mut conv = build("conv", &layouts.conv, &["load", "spectral"])?;
+    let mut render = build("render", &layouts.render, &["main", "pca_stats"])?;
     let mut transport = build(
         "transport",
         &layouts.transport,
@@ -1144,7 +1170,8 @@ fn build_pipelines(
         transport: transport.remove(0),
         mutate: one("mutate", &layouts.mutate)?,
         brush: one("brush", &layouts.brush)?,
-        render: one("render", &layouts.render)?,
+        pca_stats: render.remove(1),
+        render: render.remove(0),
     })
 }
 
