@@ -31,6 +31,7 @@ struct Forces {
     mouse_strength: f32,
     drag: vec2f,       // smudge direction, cells per frame
     _p: vec2f,
+    channel_gain: vec4f, // per-channel multiplier on the painted field (splitters)
 }
 @group(0) @binding(4) var<uniform> fx: Forces;
 @group(0) @binding(5) var<storage, read> field: array<vec2f>; // painted, per cell
@@ -90,7 +91,7 @@ fn offset(b: vec2f, a: vec2f) -> vec2f {
 }
 
 fn ext_force(pos: vec2f, cell: u32) -> vec2f {
-    var f = fx.gravity + fx.field_gain * field[cell];
+    var f = fx.gravity;
     if (fx.pull != 0.0) {
         // Ramps up over the inner 8 cells so the centre doesn't jitter.
         let d = fx.center - pos;
@@ -124,13 +125,15 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
     let pos = vec2f(f32(i), f32(j)) + 0.5;
     let w = min(1.0, 2.0 * p.sigma);
     let ext = ext_force(pos, cell);
+    let painted = fx.field_gain * field[cell];
     for (var c = 0u; c < p.channels; c++) {
         let a = mass[c * nn + cell];
         let q = max(a / p.theta_a, 0.0);
         var alpha = q * q;
         if (p.alpha_n != 2.0) { alpha = select(0.0, pow(q, p.alpha_n), q > 0.0); }
         alpha = clamp(alpha, 0.0, 1.0);
-        let f = sobel_u(c, i, j) * (1.0 - alpha) - grad_a * alpha + ext;
+        let f = sobel_u(c, i, j) * (1.0 - alpha) - grad_a * alpha + ext
+            + fx.channel_gain[c] * painted;
         var u = p.dt * f;
         if (p.momentum == 1u) { u += fx.retain * vel[c * nn + cell]; }
         var d = clamp(u, vec2f(-p.ma), vec2f(p.ma));

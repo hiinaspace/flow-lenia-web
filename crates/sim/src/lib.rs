@@ -95,6 +95,9 @@ pub struct Forces {
     /// Momentum: share of last step's displacement each cell's mass keeps,
     /// in [0, 1). 0 is plain Flow-Lenia (overdamped).
     pub momentum: f32,
+    /// Per-channel multiplier on the painted field: (1, -1, 0) sends
+    /// channel 0 along a current, channel 1 against it, and leaves 2 alone.
+    pub channel_gain: [f32; 4],
 }
 
 impl Default for Forces {
@@ -104,6 +107,7 @@ impl Default for Forces {
             pull: 0.0,
             field_gain: 1.0,
             momentum: 0.0,
+            channel_gain: [1.0; 4],
         }
     }
 }
@@ -339,7 +343,7 @@ impl Sim {
         }
         let brush_params = uniform("brush_params", 32);
         let render_params = uniform("render_params", 32);
-        let forces_params = uniform("forces_params", 64);
+        let forces_params = uniform("forces_params", 80);
         let stamp_params = uniform("stamp_params", 32);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("render"),
@@ -445,6 +449,10 @@ impl Sim {
 
     pub fn device(&self) -> &wgpu::Device {
         &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
     }
 
     pub fn shader_dir(&self) -> Option<&Path> {
@@ -765,6 +773,10 @@ impl Sim {
             push.drag[0].to_bits(),
             0,
             0,
+            f.channel_gain[0].to_bits(),
+            f.channel_gain[1].to_bits(),
+            f.channel_gain[2].to_bits(),
+            f.channel_gain[3].to_bits(),
         ];
         self.queue
             .write_buffer(&self.forces_params, 0, &u32_bytes(&words));
@@ -1004,6 +1016,85 @@ impl Sim {
             .as_ref()
             .map_or(1.0, |f| f.iter().copied().fold(0.0, f32::max));
         Ok(())
+    }
+
+    /// Blocks until the GPU has finished all submitted work.
+    pub fn wait(&self) {
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll failed");
+    }
+
+    /// Wall-clock milliseconds per dispatch of each step stage, from `reps`
+    /// back-to-back dispatches of that stage alone (after a warm-up). Runs
+    /// stages out of order, so it scrambles the state: reseed afterwards.
+    pub fn profile_stages(&mut self, reps: u32) -> Vec<(&'static str, f64)> {
+        self.write_params();
+        self.write_forces();
+        self.write_step_uniforms(1);
+        let (gx, gy) = self.groups2d();
+        let (m, q) = (self.cur, self.pcur);
+        let k = self.rule.k() as u32;
+        let channels = self.cfg.channels as u32;
+        let stages: [&'static str; 7] = [
+            "load",
+            "fft_fwd",
+            "spectral",
+            "fft_inv",
+            "growth",
+            "flow",
+            "transport",
+        ];
+        let mut out = Vec::new();
+        for (si, name) in stages.into_iter().enumerate() {
+            let run = |sim: &Self, reps: u32| {
+                let mut enc = sim.device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    for _ in 0..reps {
+                        match si {
+                            0 | 2 => {
+                                pass.set_pipeline(if si == 0 {
+                                    &sim.pipes.load
+                                } else {
+                                    &sim.pipes.spectral
+                                });
+                                pass.set_bind_group(0, &sim.groups.conv[m], &[]);
+                                pass.dispatch_workgroups(gx, gy, 1);
+                            }
+                            1 => sim.fft(&mut pass, &sim.groups.fft_fa, channels),
+                            3 => sim.fft(&mut pass, &sim.groups.fft_z, k.div_ceil(2)),
+                            4 => {
+                                pass.set_pipeline(&sim.pipes.growth);
+                                pass.set_bind_group(0, &sim.groups.growth[q], &[]);
+                                pass.dispatch_workgroups(gx, gy, 1);
+                            }
+                            5 => {
+                                pass.set_pipeline(&sim.pipes.flow);
+                                pass.set_bind_group(0, &sim.groups.flow[m], &[]);
+                                pass.dispatch_workgroups(gx, gy, 1);
+                            }
+                            _ => {
+                                pass.set_pipeline(if sim.cfg.embed {
+                                    &sim.pipes.transport_mix
+                                } else {
+                                    &sim.pipes.transport
+                                });
+                                pass.set_bind_group(0, &sim.groups.transport[m][q], &[0]);
+                                pass.dispatch_workgroups(gx, gy, 1);
+                            }
+                        }
+                    }
+                }
+                sim.queue.submit([enc.finish()]);
+                sim.wait();
+            };
+            run(self, 4);
+            let t = std::time::Instant::now();
+            run(self, reps);
+            out.push((name, t.elapsed().as_secs_f64() * 1e3 / reps as f64));
+        }
+        out
     }
 
     /// Paints mass in every channel at grid coordinates (`cx` column, `cy`

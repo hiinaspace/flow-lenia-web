@@ -618,6 +618,25 @@ impl App {
                 self.env.field_view = None;
             }
         });
+        let channels = self.env.sim.config().channels;
+        if channels > 1 {
+            ui.horizontal(|ui| {
+                ui.label("field per channel");
+                ui.spacing_mut().slider_width = 40.0;
+                for c in 0..channels {
+                    ui.add(
+                        egui::DragValue::new(&mut self.env.sim.forces.channel_gain[c])
+                            .speed(0.05)
+                            .range(-2.0..=2.0)
+                            .prefix(format!("{c}: ")),
+                    );
+                }
+            })
+            .response
+            .on_hover_text(
+                "multiplies the painted current per channel: opposite signs split channels apart",
+            );
+        }
         ui.checkbox(&mut self.show_field, "show painted field");
         ui.separator();
 

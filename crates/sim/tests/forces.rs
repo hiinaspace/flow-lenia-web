@@ -335,3 +335,38 @@ fn stamp_wraps_and_snapshot_restores() {
     assert!(v.restore(&snap).is_err());
     assert!(!v.paste_region(&clip, 5.0, 5.0, true, true));
 }
+
+/// Opposite per-channel gains on one painted current split the channels.
+#[test]
+fn channel_gains_split_channels() {
+    let cfg = Config::multispecies(&Config::large_map_matrix());
+    let mut rule = Rule::random(7, 15);
+    rule.h.iter_mut().for_each(|h| *h = 0.0);
+    let mut s = Sim::headless(N, None, rule, cfg).unwrap();
+    let mut m = vec![0f32; 3 * NN];
+    for c in 0..3 {
+        for y in 54..74 {
+            for x in 54..74 {
+                m[c * NN + y * 128 + x] = 0.1;
+            }
+        }
+    }
+    s.set_mass(&m);
+    s.paint_field(64.0, 64.0, 200.0, 1.0, [0.5, 0.0]);
+    s.forces.channel_gain = [1.0, -1.0, 0.0, 0.0];
+    s.step(30);
+    let m = s.read_mass();
+    let cx = |c: usize| {
+        let (mut w, mut x) = (0.0f64, 0.0f64);
+        for i in 0..NN {
+            let v = m[c * NN + i] as f64;
+            w += v;
+            x += v * ((i % 128) as f64 + 0.5);
+        }
+        x / w
+    };
+    let (a, b, z) = (cx(0), cx(1), cx(2));
+    assert!(a > 65.0, "channel 0 goes with the current: {a}");
+    assert!(b < 63.0, "channel 1 goes against it: {b}");
+    assert!((z - 64.0).abs() < 0.3, "channel 2 stays: {z}");
+}
