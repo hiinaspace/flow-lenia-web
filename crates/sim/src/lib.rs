@@ -10,8 +10,9 @@ pub mod rule;
 use std::path::{Path, PathBuf};
 
 pub use rule::{Border, Config, Mixing, Rule};
+use serde::{Deserialize, Serialize};
 
-pub const SHADER_NAMES: [&str; 8] = [
+pub const SHADER_NAMES: [&str; 9] = [
     "conv",
     "fft",
     "growth",
@@ -20,9 +21,10 @@ pub const SHADER_NAMES: [&str; 8] = [
     "mutate",
     "brush",
     "render",
+    "stamp",
 ];
 
-const EMBEDDED: [(&str, &str); 8] = [
+const EMBEDDED: [(&str, &str); 9] = [
     ("conv", include_str!("../shaders/conv.wgsl")),
     ("fft", include_str!("../shaders/fft.wgsl")),
     ("growth", include_str!("../shaders/growth.wgsl")),
@@ -31,6 +33,7 @@ const EMBEDDED: [(&str, &str); 8] = [
     ("mutate", include_str!("../shaders/mutate.wgsl")),
     ("brush", include_str!("../shaders/brush.wgsl")),
     ("render", include_str!("../shaders/render.wgsl")),
+    ("stamp", include_str!("../shaders/stamp.wgsl")),
 ];
 
 /// Directory holding the source shaders in this checkout.
@@ -56,7 +59,8 @@ const MAX_BATCH: u32 = 64;
 /// Beam mutation (reference `beam_mutation`): each step, with probability
 /// `p`, add one N(0, 1) delta per gene to P over a random `size` x `size`
 /// square. Only applies with parameter embedding.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Mutation {
     pub p: f32,
     pub size: u32,
@@ -79,7 +83,8 @@ impl Default for Mutation {
 
 /// Persistent external forces, in F's units (the flow before `dt`). Vectors
 /// are (x, y) in grid cells, y down.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Forces {
     /// Uniform acceleration, e.g. (0, g) for gravity downwards.
     pub gravity: [f32; 2],
@@ -122,6 +127,21 @@ pub enum PushMode {
     Smudge,
 }
 
+/// Everything spatial a sim holds besides its rule and config, for saving.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub n: u32,
+    /// Channel-major, each row-major `n * n`.
+    pub mass: Vec<f32>,
+    /// Gene-major, each row-major `n * n`.
+    pub p: Vec<f32>,
+    /// Painted field, (x, y) per cell.
+    pub field: Vec<[f32; 2]>,
+    /// Sink rate per channel and cell.
+    pub sink: Vec<f32>,
+    pub mutation_field: Option<Vec<f32>>,
+}
+
 /// A square of state copied by `copy_region`, for `paste_region`.
 #[derive(Clone, Debug)]
 pub struct Clip {
@@ -133,7 +153,7 @@ pub struct Clip {
 }
 
 /// How the render pass colours the state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RenderMode {
     /// Total mass through viridis.
     Mass = 0,
@@ -159,6 +179,8 @@ struct Pipelines {
     mutate: wgpu::ComputePipeline,
     brush: wgpu::ComputePipeline,
     paint_field: wgpu::ComputePipeline,
+    paint_sink: wgpu::ComputePipeline,
+    stamp: wgpu::ComputePipeline,
     render: wgpu::ComputePipeline,
     pca_stats: wgpu::ComputePipeline,
 }
@@ -172,6 +194,7 @@ struct Layouts {
     mutate: wgpu::BindGroupLayout,
     brush: wgpu::BindGroupLayout,
     render: wgpu::BindGroupLayout,
+    stamp: wgpu::BindGroupLayout,
 }
 
 /// Buffers whose size depends on the model (channels, kernels).
@@ -190,6 +213,8 @@ struct ModelBufs {
     field: wgpu::Buffer,
     /// Velocity (last displacement) per channel and cell, for momentum.
     vel: wgpu::Buffer,
+    /// Mass removed per step, per channel and cell.
+    sink: wgpu::Buffer,
 }
 
 /// Bind groups. `[m]` indexes the current mass buffer, `[q]` the current P.
@@ -201,6 +226,7 @@ struct Groups {
     mutate: [wgpu::BindGroup; 2],         // [q]
     brush: [wgpu::BindGroup; 2],          // [m]
     brush_field: wgpu::BindGroup,
+    brush_sink: wgpu::BindGroup,
     render: [[wgpu::BindGroup; 2]; 2], // [m][q]
     fft_fa: [wgpu::BindGroup; 2],      // rows, cols (forward)
     fft_fk: [wgpu::BindGroup; 2],
@@ -223,6 +249,7 @@ pub struct Sim {
     brush_params: wgpu::Buffer,
     render_params: wgpu::Buffer,
     forces_params: wgpu::Buffer,
+    stamp_params: wgpu::Buffer,
     texture: wgpu::Texture,
     texture_view: wgpu::TextureView,
     layouts: Layouts,
@@ -240,6 +267,12 @@ pub struct Sim {
     pub push: Option<Push>,
     /// Whether the velocity buffer holds this run's velocities.
     vel_live: bool,
+    /// Whether any sink has been painted since the last clear.
+    sinks_live: bool,
+    /// Painted mutation-rate multiplier per cell (row-major), CPU side since
+    /// beams are placed on the CPU; `None` is uniform 1. Its max, cached.
+    mutation_field: Option<Vec<f32>>,
+    mutation_field_max: f32,
     /// Colormap scale: mass `1/scale` maps to full brightness.
     pub color_scale: f32,
     pub render_mode: RenderMode,
@@ -307,6 +340,7 @@ impl Sim {
         let brush_params = uniform("brush_params", 32);
         let render_params = uniform("render_params", 32);
         let forces_params = uniform("forces_params", 64);
+        let stamp_params = uniform("stamp_params", 32);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("render"),
             size: wgpu::Extent3d {
@@ -358,6 +392,7 @@ impl Sim {
             brush_params,
             render_params,
             forces_params,
+            stamp_params,
             texture,
             texture_view,
             layouts,
@@ -371,6 +406,9 @@ impl Sim {
             forces: Forces::default(),
             push: None,
             vel_live: false,
+            sinks_live: false,
+            mutation_field: None,
+            mutation_field_max: 1.0,
             color_scale: 1.0,
             render_mode: if cfg.embed {
                 RenderMode::SpeciesPca
@@ -438,6 +476,7 @@ impl Sim {
             self.bufs = alloc_model(&self.device, self.n, cfg.channels, k);
             self.cur = 0;
             self.pcur = 0;
+            self.sinks_live = false;
             self.regroup();
         }
         self.cfg = cfg;
@@ -524,7 +563,7 @@ impl Sim {
             }
             .to_bits(),
             self.momentum_on() as u32,
-            0,
+            self.sinks_live as u32,
         ];
         self.queue.write_buffer(&self.params, 0, &u32_bytes(&words));
     }
@@ -582,7 +621,14 @@ impl Sim {
             words[1] = seed;
             let mut deltas = [0f32; MAX_KERNELS];
             let m = self.mutation;
-            let mut mutate = self.cfg.embed && m.p > 0.0 && self.rng.next_f32() < m.p;
+            // A painted rate field draws candidates at its peak rate, then
+            // thins them by the local multiplier (no extra draws without one).
+            let boost = match self.mutation_field {
+                Some(_) => self.mutation_field_max.max(1e-6),
+                None => 1.0,
+            };
+            let mut mutate =
+                self.cfg.embed && m.p > 0.0 && self.rng.next_f32() < (m.p * boost).min(1.0);
             let size = m.size.clamp(1, self.n);
             if mutate {
                 // Reference: loc uniform in [0, n - size) per axis, no wrap.
@@ -602,9 +648,14 @@ impl Sim {
                         1.0 + g * r
                     };
                     mutate = self.rng.next_f32() < keep;
-                    if !mutate {
-                        words[2..5].fill(0);
-                    }
+                }
+                if let Some(f) = &self.mutation_field {
+                    let at = |w: u32| ((w + size / 2) as usize).min(self.n as usize - 1);
+                    let local = f[at(words[3]) * self.n as usize + at(words[2])];
+                    mutate = mutate && self.rng.next_f32() < local / boost;
+                }
+                if !mutate {
+                    words[2..5].fill(0);
                 }
             }
             if mutate {
@@ -781,42 +832,178 @@ impl Sim {
     }
 
     /// Stamps `clip` centred at (`cx`, `cy`) over the disc inscribed in its
-    /// square, wrapping: `mass` replaces the mass there, `rules` the P.
-    pub fn paste_region(&mut self, clip: &Clip, cx: f32, cy: f32, mass: bool, rules: bool) {
-        let n = self.n as usize;
+    /// square, wrapping: `mass` replaces the mass there, `rules` the P. Parts
+    /// the clip lacks (another model's channel or gene count) are skipped;
+    /// returns whether anything was written.
+    pub fn paste_region(&mut self, clip: &Clip, cx: f32, cy: f32, mass: bool, rules: bool) -> bool {
         let side = clip.side;
-        let x0 = (cx - side as f32 / 2.0).round() as isize;
-        let y0 = (cy - side as f32 / 2.0).round() as isize;
-        let r2 = (side as f32 / 2.0).powi(2);
-        let stamp = |dst: &mut [f32], src: &[f32], grids: usize| {
-            for g in 0..grids {
-                for y in 0..side {
-                    for x in 0..side {
-                        let (fx, fy) = (
-                            x as f32 + 0.5 - side as f32 / 2.0,
-                            y as f32 + 0.5 - side as f32 / 2.0,
-                        );
-                        if fx * fx + fy * fy > r2 {
-                            continue;
-                        }
-                        let dy = (y0 + y as isize).rem_euclid(n as isize) as usize;
-                        let dx = (x0 + x as isize).rem_euclid(n as isize) as usize;
-                        dst[(g * n + dy) * n + dx] = src[(g * side + y) * side + x];
-                    }
+        let ss = side * side;
+        let mass = mass && clip.mass.len() == self.cfg.channels * ss;
+        let rules = rules && clip.p.len() == self.rule.k() * ss;
+        if !(mass || rules) || side == 0 {
+            return false;
+        }
+        let mut data = vec![0f32; (self.cfg.channels + self.rule.k()) * ss];
+        if mass {
+            data[..clip.mass.len()].copy_from_slice(&clip.mass);
+        }
+        if rules {
+            data[self.cfg.channels * ss..].copy_from_slice(&clip.p);
+        }
+        let buf = storage_buffer(&self.device, "clip", data.len() as u64 * 4);
+        self.queue.write_buffer(&buf, 0, &f32_bytes(&data));
+        let x0 = (cx - side as f32 / 2.0).round() as i32;
+        let y0 = (cy - side as f32 / 2.0).round() as i32;
+        let words = [
+            self.n,
+            side as u32,
+            x0 as u32,
+            y0 as u32,
+            self.cfg.channels as u32,
+            self.rule.k() as u32,
+            mass as u32,
+            rules as u32,
+        ];
+        self.queue
+            .write_buffer(&self.stamp_params, 0, &u32_bytes(&words));
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("stamp"),
+            layout: &self.layouts.stamp,
+            entries: &[
+                (0, &self.stamp_params),
+                (1, &buf),
+                (2, &self.bufs.mass[self.cur]),
+                (3, &self.bufs.p[self.pcur]),
+            ]
+            .map(|(binding, b)| wgpu::BindGroupEntry {
+                binding,
+                resource: b.as_entire_binding(),
+            }),
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipes.stamp);
+            pass.set_bind_group(0, &group, &[]);
+            let g = (side as u32).div_ceil(WG);
+            pass.dispatch_workgroups(g, g, 1);
+        }
+        self.queue.submit([enc.finish()]);
+        true
+    }
+
+    /// Paints the sink rate (mass removed per step, clamped to [0, 1]) in the
+    /// channels set in `mask`; negative `amount` lowers it.
+    pub fn paint_sink(&mut self, cx: f32, cy: f32, radius: f32, amount: f32, mask: u32) {
+        let words = [
+            self.n,
+            self.cfg.channels as u32,
+            cx.to_bits(),
+            cy.to_bits(),
+            radius.max(0.5).to_bits(),
+            amount.to_bits(),
+            mask,
+            0,
+        ];
+        self.queue
+            .write_buffer(&self.brush_params, 0, &u32_bytes(&words));
+        self.dispatch_one(&self.pipes.paint_sink, &self.groups.brush_sink);
+        self.sinks_live = true;
+    }
+
+    /// Whether any sink is painted (cheap; no readback).
+    pub fn has_sinks(&self) -> bool {
+        self.sinks_live
+    }
+
+    pub fn clear_sinks(&mut self) {
+        let bytes = vec![0u8; self.cfg.channels * self.cells() * 4];
+        self.queue.write_buffer(&self.bufs.sink, 0, &bytes);
+        self.sinks_live = false;
+    }
+
+    /// Sink rate per channel and cell, channel-major (blocking).
+    pub fn read_sinks(&self) -> Vec<f32> {
+        bytes_f32(&self.read_buffer(&self.bufs.sink))
+    }
+
+    /// Scales the mutation rate by up to `amount` (positive raises, negative
+    /// lowers) with the brush falloff; the multiplier stays in [0, 8].
+    pub fn paint_mutation(&mut self, cx: f32, cy: f32, radius: f32, amount: f32) {
+        let n = self.n as usize;
+        let f = self.mutation_field.get_or_insert_with(|| vec![1.0; n * n]);
+        let r = radius.max(0.5);
+        let (x0, x1) = ((cx - r).floor() as isize, (cx + r).ceil() as isize);
+        let (y0, y1) = ((cy - r).floor() as isize, (cy + r).ceil() as isize);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let dx = x as f32 + 0.5 - cx;
+                let dy = y as f32 + 0.5 - cy;
+                let q = (dx * dx + dy * dy) / (r * r);
+                if q >= 1.0 {
+                    continue;
                 }
+                let i = y.rem_euclid(n as isize) as usize * n + x.rem_euclid(n as isize) as usize;
+                f[i] = (f[i] + amount * (1.0 - q) * (1.0 - q)).clamp(0.0, 8.0);
             }
-        };
-        if mass && clip.mass.len() == self.cfg.channels * side * side {
-            let mut m = self.read_mass();
-            stamp(&mut m, &clip.mass, self.cfg.channels);
+        }
+        self.mutation_field_max = f.iter().copied().fold(0.0, f32::max);
+    }
+
+    pub fn clear_mutation_field(&mut self) {
+        self.mutation_field = None;
+        self.mutation_field_max = 1.0;
+    }
+
+    /// The painted mutation-rate multiplier, row-major, if any.
+    pub fn mutation_field(&self) -> Option<&[f32]> {
+        self.mutation_field.as_deref()
+    }
+
+    /// Mass, P and the painted fields (blocking readback).
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            n: self.n,
+            mass: self.read_mass(),
+            p: self.read_p(),
+            field: self.read_field(),
+            sink: self.read_sinks(),
+            mutation_field: self.mutation_field.clone(),
+        }
+    }
+
+    /// Restores a snapshot taken from a sim of the same size and model.
+    pub fn restore(&mut self, s: &Snapshot) -> Result<(), String> {
+        let nn = self.cells();
+        let (c, k) = (self.cfg.channels, self.rule.k());
+        if s.n != self.n || s.mass.len() != c * nn || s.p.len() != k * nn {
+            return Err(format!(
+                "snapshot is {0}x{0}, {1} mass and {2} P values; sim is {3}x{3} with {4} channels, k {5}",
+                s.n,
+                s.mass.len(),
+                s.p.len(),
+                self.n,
+                c,
+                k
+            ));
+        }
+        self.set_mass(&s.mass);
+        self.set_p(&s.p);
+        if s.field.len() == nn {
+            let f: Vec<f32> = s.field.iter().flat_map(|v| [v[1], v[0]]).collect();
+            self.queue.write_buffer(&self.bufs.field, 0, &f32_bytes(&f));
+        }
+        if s.sink.len() == c * nn {
             self.queue
-                .write_buffer(&self.bufs.mass[self.cur], 0, &f32_bytes(&m));
+                .write_buffer(&self.bufs.sink, 0, &f32_bytes(&s.sink));
+            self.sinks_live = s.sink.iter().any(|&v| v > 0.0);
         }
-        if rules && clip.p.len() == self.rule.k() * side * side {
-            let mut p = self.read_p();
-            stamp(&mut p, &clip.p, self.rule.k());
-            self.set_p(&p);
-        }
+        self.mutation_field = s.mutation_field.clone().filter(|f| f.len() == nn);
+        self.mutation_field_max = self
+            .mutation_field
+            .as_ref()
+            .map_or(1.0, |f| f.iter().copied().fold(0.0, f32::max));
+        Ok(())
     }
 
     /// Paints mass in every channel at grid coordinates (`cx` column, `cy`
@@ -1169,6 +1356,7 @@ fn alloc_model(device: &wgpu::Device, n: u32, channels: usize, k: usize) -> Mode
         pca: storage_buffer(device, "pca", PCA_BYTES),
         field: storage_buffer(device, "field", nn * 8),
         vel: storage_buffer(device, "vel", c * nn * 8),
+        sink: storage_buffer(device, "sink", c * nn * 4),
     }
 }
 
@@ -1242,10 +1430,11 @@ fn make_layouts(device: &wgpu::Device) -> Layouts {
         fft: layout("fft", &[uni, ro, rw]),
         growth: layout("growth", &[uni, ro, ro, ro, rw]),
         flow: layout("flow", &[uni, ro, ro, rw, uni, ro, ro]),
-        transport: layout("transport", &[uni, step, ro, rw, ro, rw, rw]),
+        transport: layout("transport", &[uni, step, ro, rw, ro, rw, rw, ro]),
         mutate: layout("mutate", &[uni, step, rw]),
         brush: layout("brush", &[uni, rw]),
         render: layout("render", &[uni, ro, ro, tex, rw]),
+        stamp: layout("stamp", &[uni, ro, rw, rw]),
     }
 }
 
@@ -1335,6 +1524,7 @@ fn make_groups(device: &wgpu::Device, l: &Layouts, s: &Shared, b: &ModelBufs) ->
                         whole(&b.p[q]),
                         whole(&b.p[q ^ 1]),
                         whole(&b.vel),
+                        whole(&b.sink),
                     ],
                 )
             })
@@ -1342,6 +1532,7 @@ fn make_groups(device: &wgpu::Device, l: &Layouts, s: &Shared, b: &ModelBufs) ->
         mutate: [0, 1].map(|q| bg(&l.mutate, vec![whole(s.params), step(), whole(&b.p[q])])),
         brush: [0, 1].map(|m| bg(&l.brush, vec![whole(s.brush_params), whole(&b.mass[m])])),
         brush_field: bg(&l.brush, vec![whole(s.brush_params), whole(&b.field)]),
+        brush_sink: bg(&l.brush, vec![whole(s.brush_params), whole(&b.sink)]),
         render: [0, 1].map(|m| {
             [0, 1].map(|q| {
                 bg(
@@ -1419,7 +1610,11 @@ fn build_pipelines(
     };
     let mut conv = build("conv", &layouts.conv, &["load", "spectral"])?;
     let mut render = build("render", &layouts.render, &["main", "pca_stats"])?;
-    let mut brush = build("brush", &layouts.brush, &["main", "paint_field"])?;
+    let mut brush = build(
+        "brush",
+        &layouts.brush,
+        &["main", "paint_field", "paint_sink"],
+    )?;
     let mut transport = build(
         "transport",
         &layouts.transport,
@@ -1434,8 +1629,10 @@ fn build_pipelines(
         transport_mix: transport.remove(1),
         transport: transport.remove(0),
         mutate: one("mutate", &layouts.mutate)?,
+        paint_sink: brush.remove(2),
         paint_field: brush.remove(1),
         brush: brush.remove(0),
+        stamp: one("stamp", &layouts.stamp)?,
         pca_stats: render.remove(1),
         render: render.remove(0),
     })

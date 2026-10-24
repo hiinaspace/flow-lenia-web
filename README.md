@@ -31,10 +31,19 @@ Next: directed rule search.
   blocks), render (mass; channels as raw RGB or mixed in Oklab; species by
   PCA of P or the reference hue), live total mass, shader hot
   reload. `--size N` picks the grid. Tools: mass brush, push (attract /
-  repel), smudge, flow (paint a static current, shown as arrows), and clone
-  (six slots; stamp mass, rules, or both). Forces: gravity, pull to the
-  centre (a little planet), the painted field's gain, and momentum. A
-  mutation gradient calms the centre or the rim.
+  repel), smudge, flow (paint a static current, shown as arrows), clone
+  (right click picks a live source point in any environment, left click
+  stamps mass, rules or both), emit (a source that keeps stamping at random
+  spots in a region), and painted mutation-rate and per-channel sink fields.
+  Forces: gravity, pull to the centre (a little planet), the painted field's
+  gain, and momentum. A mutation gradient calms the centre or the rim.
+- Palette (right panel): more environments ("cultures"), each its own sim
+  with its own rule, settings and speed. Click one to view and edit it with
+  the same controls; speed 0 freezes it as a stored organism (Freeze source
+  makes one from the clone source). Fork view copies the current one. Save
+  writes every culture, emitters included, to
+  `~/.local/share/flow-lenia/palettes/<name>/`; Load adds a saved palette's
+  cultures. State is raw f32, so a 512² culture is ~20 MB.
 - `tools/golden`: uv project that dumps reference states from
   Thomick/FlowLenia (CPU JAX, pinned to the reference's 2024 versions) into
   `crates/sim/tests/golden/`, plus each case's float64 self-divergence.
@@ -74,7 +83,9 @@ cargo run --release -p viewer -- --probe out.png 1500 full torus multi:1
 - `forces`: gravity and pull move mass the right way and conserve it;
   momentum speeds a falling blob up and lets it coast; the painted field,
   mouse push and smudge act locally; clone stamps copy mass and P
-  separately; a mutation gradient of 1 spares the centre.
+  separately; a mutation gradient of 1 spares the centre; sinks drain only
+  their channels; a painted mutation field steers beams; stamps wrap and
+  snapshots round-trip.
 - `mixing`: gene values are selected, never blended; reference softmax with
   no mass is uniform over the window; beam mutation shifts one square.
 - `mass`: relative drift over 10k steps at 512² (gate 1e-4).

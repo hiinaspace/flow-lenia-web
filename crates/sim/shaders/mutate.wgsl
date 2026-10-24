@@ -6,7 +6,7 @@ struct Params {
     n: u32, k: u32, npairs: u32, dd: i32,
     dt: f32, sigma: f32, ma: f32, border: u32,
     channels: u32, theta_a: f32, alpha_n: f32, embed: u32,
-    mix_proportional: u32, mix_beta: f32, momentum: u32, _p1: u32, // momentum: velocity carried (flow, transport)
+    mix_proportional: u32, mix_beta: f32, momentum: u32, sinks: u32, // momentum: velocity carried; sinks: sink field on (transport)
 }
 
 struct Step {

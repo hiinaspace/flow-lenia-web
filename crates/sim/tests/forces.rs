@@ -229,3 +229,109 @@ fn mutation_gradient_spares_the_centre() {
     assert!(fo > 0.1, "rim should mutate: {fo}");
     assert!(fi < 0.4 * fo, "centre {fi} vs rim {fo}");
 }
+
+/// A sink on channel 0 removes only channel 0, at its painted rate.
+#[test]
+fn sinks_remove_masked_channels() {
+    let cfg = Config::multispecies(&Config::large_map_matrix());
+    let mut rule = Rule::random(7, 15);
+    rule.h.iter_mut().for_each(|h| *h = 0.0);
+    let mut s = Sim::headless(N, None, rule, cfg).unwrap();
+    s.set_mass(&vec![0.1; 3 * NN]);
+    s.paint_sink(64.0, 64.0, 200.0, 0.1, 0b001);
+    let sink = s.read_sinks();
+    assert!(
+        (sink[64 * 128 + 64] - 0.1).abs() < 1e-3,
+        "{}",
+        sink[64 * 128 + 64]
+    );
+    assert!(sink[NN..].iter().all(|&v| v == 0.0));
+    let total = |m: &[f32], c: usize| {
+        m[c * NN..(c + 1) * NN]
+            .iter()
+            .map(|&v| v as f64)
+            .sum::<f64>()
+    };
+    let m0 = s.read_mass();
+    s.step(5);
+    let m1 = s.read_mass();
+    assert!(total(&m1, 0) < 0.8 * total(&m0, 0), "channel 0 drained");
+    for c in 1..3 {
+        assert!(
+            (total(&m1, c) / total(&m0, c) - 1.0).abs() < 1e-4,
+            "channel {c} kept"
+        );
+    }
+    s.clear_sinks();
+    let m2 = s.read_mass();
+    s.step(5);
+    assert!((s.total_mass() / m2.iter().map(|&v| v as f64).sum::<f64>() - 1.0).abs() < 1e-4);
+}
+
+/// A painted zero-rate disc gets no beams; a boosted one gets most of them.
+#[test]
+fn mutation_field_steers_beams() {
+    let cfg = Config {
+        mixing: Mixing::Proportional,
+        ..Config::multispecies(&Config::large_map_matrix())
+    };
+    let mut s = Sim::headless(N, None, Rule::random(7, 15), cfg).unwrap();
+    s.seed_blank();
+    s.reset_p();
+    let p0 = s.read_p();
+    s.mutation = Mutation {
+        p: 0.2,
+        size: 4,
+        ..Default::default()
+    };
+    s.paint_mutation(32.0, 64.0, 20.0, -8.0); // off on the left
+    s.paint_mutation(96.0, 64.0, 20.0, 7.0); // up to 8x on the right
+    s.step(400);
+    let p = s.read_p();
+    let changed = |cx: f32| {
+        let mut k = 0;
+        for y in 54..74 {
+            for x in (cx as usize - 10)..(cx as usize + 10) {
+                k += (p[y * 128 + x] != p0[y * 128 + x]) as u32;
+            }
+        }
+        k
+    };
+    let (off, hot) = (changed(32.0), changed(96.0));
+    assert_eq!(off, 0, "zero-rate centre mutated");
+    assert!(hot > 40, "boosted centre barely mutated: {hot}");
+    s.clear_mutation_field();
+    assert!(s.mutation_field().is_none());
+}
+
+/// Pasting a clip larger than the grid wraps; snapshot/restore round-trips.
+#[test]
+fn stamp_wraps_and_snapshot_restores() {
+    let cfg = Config::multispecies(&Config::large_map_matrix());
+    let mut s = Sim::headless(N, None, Rule::random(7, 15), cfg.clone()).unwrap();
+    s.seed_full(5);
+    s.seed_p_blocks(5, 4);
+    s.paint_field(10.0, 10.0, 8.0, 1.0, [1.0, 0.0]);
+    s.paint_sink(20.0, 20.0, 8.0, 0.2, 0b111);
+    s.paint_mutation(30.0, 30.0, 8.0, 2.0);
+    let clip = s.copy_region(64.0, 64.0, 16);
+    assert!(s.paste_region(&clip, 2.0, 2.0, true, true));
+    let m = s.read_mass();
+    // The clip's top-left is (-6, -6): its cell (8, 8) lands at (2, 2) and
+    // (5, 5) wraps round to (127, 127).
+    assert_eq!(m[2 * 128 + 2], clip.mass[8 * 16 + 8]);
+    assert_eq!(m[127 * 128 + 127], clip.mass[5 * 16 + 5]);
+    let snap = s.snapshot();
+    let mut t = Sim::headless(N, None, Rule::random(7, 15), cfg).unwrap();
+    t.restore(&snap).unwrap();
+    let back = t.snapshot();
+    assert_eq!(back.mass, snap.mass);
+    assert_eq!(back.p, snap.p);
+    assert_eq!(back.field, snap.field);
+    assert_eq!(back.sink, snap.sink);
+    assert_eq!(back.mutation_field, snap.mutation_field);
+    // A mismatched model refuses instead of corrupting.
+    let mut v = Sim::headless(N, None, Rule::random(1, 10), Config::vanilla(&[vec![10]])).unwrap();
+    assert!(v.restore(&snap).is_err());
+    assert!(!v.paste_region(&clip, 5.0, 5.0, true, true));
+}

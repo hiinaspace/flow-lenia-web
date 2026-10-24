@@ -2781,6 +2781,8 @@ dependencies = [
  "log",
  "notify",
  "pollster",
+ "serde",
+ "serde_json",
  "sim",
 ]
 

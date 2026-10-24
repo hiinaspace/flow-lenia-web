@@ -15,11 +15,12 @@
 //
 // With momentum on, both entry points also write each destination's velocity
 // per channel: the mass-weighted mean displacement of what arrived.
+// With sinks on, each channel's arriving mass is scaled by 1 - sink there.
 struct Params {
     n: u32, k: u32, npairs: u32, dd: i32,
     dt: f32, sigma: f32, ma: f32, border: u32, // border: 0 wall, 1 torus
     channels: u32, theta_a: f32, alpha_n: f32, embed: u32,
-    mix_proportional: u32, mix_beta: f32, momentum: u32, _p1: u32, // momentum: velocity carried (flow, transport)
+    mix_proportional: u32, mix_beta: f32, momentum: u32, sinks: u32, // momentum: velocity carried; sinks: sink field on (transport)
 }
 
 struct Step {
@@ -35,6 +36,7 @@ struct Step {
 @group(0) @binding(4) var<storage, read> p_src: array<f32>;      // P, k grids
 @group(0) @binding(5) var<storage, read_write> p_dst: array<f32>;
 @group(0) @binding(6) var<storage, read_write> vel: array<vec2f>; // C grids, read by flow.wgsl
+@group(0) @binding(7) var<storage, read> sink: array<f32>;        // C grids, removal per step
 
 const MAX_WINDOW: u32 = 121u; // (2 dd + 1)^2 for dd <= 5
 
@@ -50,6 +52,11 @@ fn contribution(c: u32, s: u32, di: i32, dj: i32) -> f32 {
 
 fn source_disp(c: u32, s: u32) -> vec2f {
     return disp[c * p.n * p.n + s].xy;
+}
+
+fn sunk(c: u32, cell: u32, mass: f32) -> f32 {
+    if (p.sinks == 0u) { return mass; }
+    return mass * (1.0 - clamp(sink[c * p.n * p.n + cell], 0.0, 1.0));
 }
 
 fn store_vel(c: u32, cell: u32, mom: vec2f, mass: f32) {
@@ -87,7 +94,7 @@ fn transport(@builtin(global_invocation_id) g: vec3u) {
                 if (p.momentum == 1u) { mom += m * source_disp(c, u32(s)); }
             }
         }
-        next[c * nn + g.y * p.n + g.x] = acc;
+        next[c * nn + g.y * p.n + g.x] = sunk(c, g.y * p.n + g.x, acc);
         if (p.momentum == 1u) { store_vel(c, g.y * p.n + g.x, mom, acc); }
     }
 }
@@ -135,7 +142,7 @@ fn transport_mix(@builtin(global_invocation_id) g: vec3u) {
         }
     }
     for (var c = 0u; c < p.channels; c++) {
-        next[c * nn + cell] = acc[c];
+        next[c * nn + cell] = sunk(c, cell, acc[c]);
         if (p.momentum == 1u) { store_vel(c, cell, mom[c], acc[c]); }
     }
     var total = 0.0;
