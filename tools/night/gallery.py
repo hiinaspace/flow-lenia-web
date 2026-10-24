@@ -131,9 +131,21 @@ for arm, (title, blurb) in ARMS.items():
             acards.append(f'''<figure><img src="data:image/gif;base64,{b64(os.path.join(adir, it['gif']))}" alt="{html.escape(it['label'])} timelapse">
 <figcaption><b>{html.escape(it['label'])}</b> · {c[-1]['step']} steps<br>{spark([x['species'] for x in c], 'effective species')}{spark([x['seen_bins'] for x in c], 'genome bins ever seen')}{spark([x['turnover'] for x in c], 'turnover')}</figcaption></figure>''')
         assay_html = f'''<h3>Long-run evolution assays</h3><p class="k">Mutation on, {opt('--assay-steps', 30000)} steps. Curves are over mass-weighted genome bins: effective species, bins ever occupied (novelty), and turnover between samples.</p><div class="grid">{''.join(acards)}</div>'''
+    census_html = ''
+    if arm != 'multi-random' and '--no-census' not in sys.argv:
+        cdir = os.path.join(out, arm + '-census')
+        subprocess.run([bin_for(arm), 'census', os.path.abspath(arm_dir), cdir, '--top', str(opt('--census-top', 60))],
+                       check=True)
+        rows = json.load(open(os.path.join(cdir, 'census.json')))
+        moving = [r for r in rows if r['code'].startswith('G')]
+        show = (moving[:8] + [r for r in rows if not r['code'].startswith('G')])[:16]
+        ccards = ''.join(f'''<figure class="sm"><img src="data:image/png;base64,{b64(os.path.join(cdir, 'crops', r['example']['crop']))}" alt="{html.escape(r['code'])}">
+<figcaption><b>{html.escape(r['code'])}</b><br>{r['count']} bodies in {r['worlds']} worlds{f" · {r['mean_speed']:.3f} c/step" if r['mean_speed'] is not None else ''}</figcaption></figure>''' for r in show)
+        kinds = {k: sum(r['count'] for r in rows if r['code'].startswith(k)) for k in 'SPGZ'}
+        census_html = f'''<h3>Census</h3><p class="k">{len(rows)} body codes in the top {opt('--census-top', 60)} worlds. Bodies by class: {kinds['S']} static, {kinds['P']} pulsing, {kinds['G']} gliding, {kinds['Z']} unsettled. Code: class, rotational symmetry order, log2 mass, log2 size{', dominant channel' if arm != 'vanilla' else ''}. Gliders first.</p><div class="grid sm">{ccards}</div>'''
     sections.append(f'''<section><h2>{html.escape(title)}</h2><p>{html.escape(blurb)}</p>
 <p class="k">{len(rows)} evaluations · {cells} archive cells · palette <code>overnight-{arm}</code></p>
-<div class="grid">{''.join(cards)}</div>{assay_html}</section>''')
+<div class="grid">{''.join(cards)}</div>{assay_html}{census_html}</section>''')
 
 rows_html = ''.join(f"<tr><td>{html.escape(s['title'])}</td><td>{s['evals']}</td><td>{s['cells']}</td><td>{s['median']:.2f}</td><td>{s['top20']:.2f}</td><td>{s['best']:.2f}</td></tr>" for s in summary)
 page = f'''<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -146,6 +158,7 @@ body {{ background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-ser
 h1 {{ font-size:26px; margin:0 0 4px; }} h2 {{ font-size:20px; margin:32px 0 4px; }}
 p {{ max-width:72ch; }} .k {{ color:var(--muted); font-size:13px; }}
 .grid {{ display:grid; grid-template-columns:repeat(auto-fill, minmax(220px, 1fr)); gap:12px; }}
+.grid.sm {{ grid-template-columns:repeat(auto-fill, minmax(120px, 1fr)); }}
 figure {{ margin:0; background:var(--card); border:1px solid var(--line); border-radius:8px; overflow:hidden; }}
 figure img {{ width:100%; display:block; image-rendering:pixelated; background:#000; }}
 figcaption {{ padding:8px 10px; font-size:13px; }} code {{ font-size:11px; color:var(--muted); }}

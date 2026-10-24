@@ -344,6 +344,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("assay") {
         return assay(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("census") {
+        return census_cmd(&args[1..]);
+    }
     let dir = PathBuf::from(args.first().expect("usage: search <dir> <arm> ..."));
     let arm = match args.get(1).map(String::as_str) {
         Some("vanilla") => Arm::Vanilla,
@@ -762,4 +765,111 @@ fn assay(args: &[String]) {
         serde_json::to_string_pretty(&index).unwrap(),
     )
     .unwrap();
+}
+
+/// search census <arm dir> <outdir> [--top K] [--window 200] [--frames 11]
+///
+/// Re-runs the top K archive elites, watches each world for a short window,
+/// segments it into bodies and counts body codes across worlds (Catagolue
+/// style). Writes census.json and one cropped PNG per code.
+fn census_cmd(args: &[String]) {
+    let dir = PathBuf::from(&args[0]);
+    let out = PathBuf::from(&args[1]);
+    let top: usize = arg(args, "--top", 10_000);
+    let window: u32 = arg(args, "--window", 200);
+    let nframes: u32 = arg(args, "--frames", 11);
+    std::fs::create_dir_all(out.join("crops")).unwrap();
+    let archive: Archive =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("archive.json")).unwrap()).unwrap();
+    let proto: Protocol = serde_json::from_value(
+        serde_json::from_str::<serde_json::Value>(
+            &std::fs::read_to_string(dir.join("run.json")).unwrap(),
+        )
+        .unwrap()["protocol"]
+            .clone(),
+    )
+    .unwrap();
+    let mut elites: Vec<(String, f32, u64)> = archive.cells.values().cloned().collect();
+    elites.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    elites.truncate(top);
+    let mut lab = Lab::new().unwrap();
+    let n = proto.n as usize;
+    // code -> (count, worlds, example, speeds)
+    let mut table: std::collections::BTreeMap<
+        String,
+        (
+            u32,
+            std::collections::BTreeSet<String>,
+            serde_json::Value,
+            Vec<f32>,
+        ),
+    > = Default::default();
+    for (i, (hash, _score, seed)) in elites.iter().enumerate() {
+        let g: Genome = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("genomes").join(format!("{hash}.json"))).unwrap(),
+        )
+        .unwrap();
+        if lab.rollout(&g, *seed, &proto).is_err() {
+            continue;
+        }
+        let mut frames = Vec::new();
+        let dt = window / (nframes - 1).max(1);
+        let s = lab.sim(&g, proto.n).unwrap();
+        frames.push(s.read_mass());
+        for _ in 1..nframes {
+            s.step(dt);
+            frames.push(s.read_mass());
+        }
+        let channels = s.config().channels;
+        let bodies = search::census::census(&frames, channels, n, dt);
+        let mut image = None;
+        for b in bodies {
+            let entry = table
+                .entry(b.code.clone())
+                .or_insert_with(|| (0, Default::default(), serde_json::Value::Null, vec![]));
+            entry.0 += 1;
+            entry.1.insert(hash.clone());
+            if b.speed.is_finite() {
+                entry.3.push(b.speed);
+            }
+            if entry.2.is_null() {
+                // Crop a square around the body from the scoring render.
+                let rgba = image.get_or_insert_with(|| lab.render(&g, proto.n)).clone();
+                let img = image::RgbaImage::from_raw(proto.n, proto.n, rgba).unwrap();
+                let half = ((b.gyradius * 3.0).max(12.0) as i32).min(n as i32 / 2);
+                let side = (2 * half) as u32;
+                let mut crop = image::RgbaImage::new(side, side);
+                for y in 0..side {
+                    for x in 0..side {
+                        let sx = (b.at[0] as i32 - half + x as i32).rem_euclid(n as i32) as u32;
+                        let sy = (b.at[1] as i32 - half + y as i32).rem_euclid(n as i32) as u32;
+                        crop.put_pixel(x, y, *img.get_pixel(sx, sy));
+                    }
+                }
+                let crop =
+                    image::imageops::resize(&crop, 96, 96, image::imageops::FilterType::Nearest);
+                let name = format!("{}.png", b.code);
+                crop.save(out.join("crops").join(&name)).unwrap();
+                entry.2 = serde_json::json!({"hash": hash, "seed": format!("{seed:016x}"), "at": b.at,
+                    "mass": b.mass, "gyradius": b.gyradius, "symmetry": b.symmetry, "crop": name});
+            }
+        }
+        if i % 20 == 0 {
+            eprintln!("census {}/{}: {} codes", i + 1, elites.len(), table.len());
+        }
+    }
+    let mut rows: Vec<serde_json::Value> = table
+        .into_iter()
+        .map(|(code, (count, worlds, example, speeds))| {
+            let speed = if speeds.is_empty() { f32::NAN } else { speeds.iter().sum::<f32>() / speeds.len() as f32 };
+            serde_json::json!({"code": code, "count": count, "worlds": worlds.len(), "mean_speed": speed, "example": example})
+        })
+        .collect();
+    rows.sort_by(|a, b| b["worlds"].as_u64().cmp(&a["worlds"].as_u64()));
+    std::fs::write(
+        out.join("census.json"),
+        serde_json::to_string_pretty(&rows).unwrap(),
+    )
+    .unwrap();
+    eprintln!("{} codes from {} worlds", rows.len(), elites.len());
 }
