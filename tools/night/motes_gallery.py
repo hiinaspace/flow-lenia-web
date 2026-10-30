@@ -54,6 +54,19 @@ for f in glob.glob(os.path.join(root, '*measure*.jsonl')):
         r = json.loads(line)
         if r['metrics']['cells'] >= 20 and os.path.exists(r['world']):
             measured.append(r)
+def generations(world):
+    """Mean generation reached by the end of the run that produced `world`."""
+    try:
+        lines = open(os.path.join(os.path.dirname(world), 'trajectory.jsonl')).read().strip().splitlines()
+        return json.loads(lines[-1])['generation']
+    except (OSError, IndexError, ValueError):
+        return 0.0
+
+
+# Only worlds that actually evolved: motion in a world that ran 2-3
+# generations is mostly inherited from its random starting population.
+MIN_GEN = opt('--min-gen', 7.0)
+measured = [r for r in measured if generations(r['world']) >= MIN_GEN]
 measured.sort(key=lambda r: -r['metrics']['speed'])
 seen, show = set(), []
 for r in measured:
@@ -81,7 +94,7 @@ for r in show:
     m = r['metrics']
     phys = json.load(open(os.path.join(os.path.dirname(world), 'phys.in.json')))
     facts = (f"speed {m['speed']:.3f} radii/t · straightness {m['straightness']:.2f} · jets {m['jet_share']:.0%} · "
-             f"{m['phenotypes']:.0f} phenotypes · {m['cells']} cells")
+             f"{m['phenotypes']:.0f} phenotypes · {m['cells']} cells · {generations(world):.0f} generations")
     knobs = (f"growth {phys['food_growth']} · jet cost {phys['thrust_cost']} · patchiness {phys['patchiness']}"
              f" · drift {phys.get('patch_drift', 0)} · drag {phys['drag_n']}")
     rel = os.path.relpath(world, REPO)
@@ -150,7 +163,7 @@ svg {{ color:var(--accent); display:block; }}
 <div><h2>What the night found</h2>{findings}</div>
 </div>
 <h2>Most motile evolved worlds</h2>
-<p class="k">Picked by measured net jet speed after evolution. Left: the whole 400-unit dish. Right: a camera that follows one jet-driven cell, then its daughter when it buds or dies. Orange rims are fixed jets; red organelles mark biters; brighter fill means a fuller energy store. Open any of them live with the command under it (from the repo on sayu, in nix-shell: <code>cargo run --release -p viewer --bin motes-view -- &lt;world.json&gt;</code>).</p>
+<p class="k">Picked by measured net jet speed, among worlds that evolved at least {MIN_GEN:.0f} generations (the high-food stage 1 worlds moved faster but ran only 2–4 generations, so their motion is mostly inherited from the random start). Left: the whole 400-unit dish. Right: a camera that follows one jet-driven cell, then its daughter when it buds or dies. Orange rims are fixed jets; red organelles mark biters; brighter fill means a fuller energy store. Open any of them live with the command under it (from the repo on sayu, in nix-shell: <code>cargo run --release -p viewer --bin motes-view -- &lt;world.json&gt;</code>).</p>
 <div class="plates">{''.join(cards)}</div>
 <h2>What each economy evolved</h2>
 <p class="k">Each row is one world started from 300 random cells and run 300k steps with mutation on. Values are population means over the last fifth of the run, with the change from the start in brackets. Fixed jet and drive are jet strengths (0–8); chemotaxis is the receptor gain (−4 flees food, +4 seeks it); bite drains touched cells (0–2).</p>
