@@ -18,10 +18,13 @@ use serde::{Deserialize, Serialize};
 /// space of `GENES`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Genome {
-    pub g: [f32; GENES],
+    /// GENES values; worlds saved before the `drive` gene have 15.
+    pub g: Vec<f32>,
 }
 
-pub const GENES: usize = 15;
+pub const GENES: usize = 16;
+/// The lineage-marker gene, which drifts every division.
+pub const HUE: usize = 14;
 
 /// (name, lo, hi) of each gene; values decode linearly from [0, 1].
 pub const GENE_RANGES: [(&str, f32, f32); GENES] = [
@@ -40,12 +43,13 @@ pub const GENE_RANGES: [(&str, f32, f32); GENES] = [
     ("divide_at", 1.5, 6.0), // energy, in multiples of the body's cost
     ("bite", 0.0, 2.0),      // energy drained from touching foreign cells
     ("hue", 0.0, 1.0),       // neutral marker for lineages
+    ("drive", 0.0, 8.0),     // receptor-driven jets (only with Physics::drive_gene)
 ];
 
 impl Genome {
     pub fn get(&self, i: usize) -> f32 {
         let (_, lo, hi) = GENE_RANGES[i];
-        lo + (hi - lo) * self.g[i].clamp(0.0, 1.0)
+        lo + (hi - lo) * self.g.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0)
     }
     pub fn n_mem(&self) -> usize {
         self.get(0).round() as usize
@@ -57,22 +61,19 @@ impl Genome {
         self.n_mem() + self.n_int()
     }
     pub fn random(rng: &mut Rng) -> Self {
-        let mut g = [0f32; GENES];
+        let mut g = vec![0f32; GENES];
         for x in &mut g {
             *x = rng.f32();
         }
         Self { g }
     }
     pub fn mutate(&self, rng: &mut Rng, sigma: f32) -> Self {
-        let mut g = self.g;
+        let mut g = self.g.clone();
+        g.resize(GENES, 0.0);
         for (i, x) in g.iter_mut().enumerate() {
             // The hue drifts every division so lineages stay distinguishable.
-            let s = if i == GENES - 1 {
-                sigma.max(0.02)
-            } else {
-                sigma
-            };
-            if i == GENES - 1 || rng.f32() < 0.3 {
+            let s = if i == HUE { sigma.max(0.02) } else { sigma };
+            if i == HUE || rng.f32() < 0.3 {
                 *x = (*x + s * rng.normal()).clamp(0.0, 1.0);
             }
         }
@@ -105,6 +106,10 @@ pub struct Physics {
     pub bite_eff: f32,
     pub mutation: f32,
     pub max_cells: usize,
+    /// Receptor-driven jets get their own gene (`drive`) instead of sharing
+    /// the fixed jet's strength. Off for worlds saved before it existed.
+    #[serde(default)]
+    pub drive_gene: bool,
 }
 
 impl Default for Physics {
@@ -128,6 +133,7 @@ impl Default for Physics {
             bite_eff: 0.5,
             mutation: 0.05,
             max_cells: 1500,
+            drive_gene: false,
         }
     }
 }
@@ -575,7 +581,7 @@ impl World {
                 // Jets: a sector of the membrane pushes inward (the cell moves
                 // away from the jet), steered by the food the opposite side senses.
                 let mut jet_work = 0f32;
-                if thrust > 0.01 {
+                if thrust > 0.01 || (p.drive_gene && g.get(15) > 0.01) {
                     let fs: Vec<f32> = (0..m).map(|i| sample(c.pos[i])).collect();
                     let mean = fs.iter().sum::<f32>() / m as f32;
                     let spread = fs.iter().cloned().fold(f32::MIN, f32::max)
@@ -593,7 +599,11 @@ impl World {
                         // around the membrane (adaptation), in [-1, 1].
                         let contrast = (front - mean) / (0.5 * spread + 1e-4);
                         let sensed = (chemo * contrast.clamp(-1.0, 1.0)).max(0.0);
-                        let f = thrust * (w + sensed);
+                        let f = if p.drive_gene {
+                            thrust * w + g.get(15) * sensed
+                        } else {
+                            thrust * (w + sensed)
+                        };
                         if f < 1e-4 {
                             continue;
                         }
@@ -804,7 +814,9 @@ mod tests {
         let mut phys = Physics::default();
         phys.food_cap = 0.0;
         phys.basal_cost = 0.0;
-        let genome = Genome { g: [0.5; GENES] };
+        let genome = Genome {
+            g: vec![0.5; GENES],
+        };
         let mut w = World::new(phys, 1, 0, None);
         w.spawn(genome, [0.5, 399.8], 1.0, 5.0, 0, 0);
         let a0 = w.cells[0].area(400.0);
@@ -825,7 +837,9 @@ mod tests {
             phys.thrust_cost = 0.0;
             phys.food_growth = 0.0;
             phys.food_diffusion = 0.0;
-            let mut genome = Genome { g: [0.5; GENES] };
+            let mut genome = Genome {
+                g: vec![0.5; GENES],
+            };
             genome.g[5] = 0.6; // jets on
             genome.g[7] = chemo;
             genome.g[8] = 0.0;
@@ -850,13 +864,50 @@ mod tests {
         assert!(up > 5.0 && down < up - 10.0, "up {up} down {down}");
     }
 
+    /// With the drive gene, a cell with no fixed jet still climbs a gradient
+    /// on receptor-driven jets alone.
+    #[test]
+    fn drive_alone_climbs_a_gradient() {
+        let mut phys = Physics::default();
+        phys.basal_cost = 0.0;
+        phys.thrust_cost = 0.0;
+        phys.food_growth = 0.0;
+        phys.food_diffusion = 0.0;
+        phys.drive_gene = true;
+        let mut genome = Genome {
+            g: vec![0.5; GENES],
+        };
+        genome.g[5] = 0.0; // no fixed jet
+        genome.g[15] = 0.5; // drive
+        genome.g[7] = 1.0; // seek food
+        genome.g[8] = 0.0;
+        genome.g[11] = 0.0;
+        genome.g[13] = 0.0;
+        let mut w = World::new(phys, 1, 0, None);
+        let g = w.phys.grid;
+        for y in 0..g {
+            for x in 0..g {
+                w.food[y * g + x] = 0.05 + x as f32 / g as f32;
+            }
+        }
+        w.spawn(genome, [200.0, 200.0], 1.0, 5.0, 0, 0);
+        let x0 = w.cells[0].centroid(400.0)[0];
+        for _ in 0..1500 {
+            w.step();
+        }
+        let dx = w.cells[0].centroid(400.0)[0] - x0;
+        assert!(dx > 5.0, "moved {dx}");
+    }
+
     #[test]
     fn a_jet_moves_a_cell() {
         let mut phys = Physics::default();
         phys.basal_cost = 0.0;
         phys.food_cap = 0.0;
         phys.thrust_cost = 0.0;
-        let mut genome = Genome { g: [0.5; GENES] };
+        let mut genome = Genome {
+            g: vec![0.5; GENES],
+        };
         genome.g[5] = 1.0; // full thrust
         genome.g[7] = 0.5; // no chemotaxis
         genome.g[8] = 0.0; // no muscles
@@ -885,7 +936,9 @@ mod tests {
             phys.muscle_cost = 0.0;
             phys.drag_n = 4.0;
             phys.drag_t = drag_t;
-            let mut genome = Genome { g: [0.5; GENES] };
+            let mut genome = Genome {
+                g: vec![0.5; GENES],
+            };
             genome.g[5] = 0.0;
             genome.g[8] = 1.0;
             genome.g[9] = 0.6;
@@ -976,7 +1029,7 @@ impl World {
         let dt_total = (self.time - t0) as f32;
         let (mut sp, mut st, mut cnt, mut jets) = (0f32, 0f32, 0usize, 0usize);
         for c in &self.cells {
-            let jet = c.genome.get(5) > 0.5;
+            let jet = c.genome.get(5) > 0.5 || (self.phys.drive_gene && c.genome.get(15) > 0.5);
             jets += jet as usize;
             let Some(pts) = track.get(&c.id) else {
                 continue;

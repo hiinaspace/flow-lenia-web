@@ -3,6 +3,7 @@
 //! Runs one world headless and writes a GIF, the final PNG, the world as
 //! JSON, and a stats line per frame.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -24,6 +25,7 @@ fn main() {
         Some("run") => run(&args[1..]),
         Some("search") => search::search(&args[1..]),
         Some("clip") => clip(&args[1..]),
+        Some("evolve") => evolve(&args[1..]),
         _ => eprintln!(
             "usage: motes run <out-dir> [--seed S] [--cells N] [--steps S] [--frames F] [--side PX] [--phys file.json]"
         ),
@@ -187,4 +189,101 @@ fn clip(args: &[String]) {
             .unwrap();
         }
     }
+}
+
+/// motes evolve <out-dir> [--phys file.json] [--seed S] [--cells N] [--steps S] [--every K] [--snapshots N]
+///
+/// One long world with in-world evolution. Every `--every` steps it logs
+/// population, turnover, lineages and the mean / quartiles of each gene to
+/// trajectory.jsonl; it saves `--snapshots` world states along the way (for
+/// the viewer) and a GIF of the whole run.
+fn evolve(args: &[String]) {
+    let out = PathBuf::from(&args[0]);
+    std::fs::create_dir_all(&out).unwrap();
+    let phys: Physics = args
+        .iter()
+        .position(|a| a == "--phys")
+        .and_then(|i| args.get(i + 1))
+        .map(|p| serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap())
+        .unwrap_or_default();
+    let seed: u64 = arg(args, "--seed", 1);
+    let cells: usize = arg(args, "--cells", 300);
+    let steps: u64 = arg(args, "--steps", 500_000);
+    let every: u64 = arg(args, "--every", 2000);
+    let snaps: u64 = arg(args, "--snapshots", 5);
+    let mut w = World::new(phys, seed, cells, None);
+    std::fs::write(
+        out.join("phys.json"),
+        serde_json::to_string(&w.phys).unwrap(),
+    )
+    .unwrap();
+    let mut traj = std::fs::File::create(out.join("trajectory.jsonl")).unwrap();
+    let gif = std::fs::File::create(out.join("world.gif")).unwrap();
+    let mut enc = image::codecs::gif::GifEncoder::new_with_speed(gif, 10);
+    enc.set_repeat(image::codecs::gif::Repeat::Infinite)
+        .unwrap();
+    let frame_every = (steps / 60).max(every);
+    let snap_every = (steps / snaps.max(1)).max(1);
+    let (mut b0, mut d0) = (0u64, 0u64);
+    let t0 = Instant::now();
+    while w.steps < steps && !w.cells.is_empty() {
+        w.step();
+        if w.steps % every == 0 {
+            let n = w.cells.len();
+            let mut genes = serde_json::Map::new();
+            for (i, (name, _, _)) in motes::GENE_RANGES.iter().enumerate() {
+                let mut v: Vec<f32> = w.cells.iter().map(|c| c.genome.get(i)).collect();
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let q = |p: f32| v[((v.len() - 1) as f32 * p) as usize];
+                let mean = v.iter().sum::<f32>() / v.len() as f32;
+                genes.insert(
+                    name.to_string(),
+                    serde_json::json!([mean, q(0.25), q(0.5), q(0.75)]),
+                );
+            }
+            // Lineages: distinct ancestors 20 generations back can't be known
+            // without a tree, so count distinct hue bins as a cheap proxy.
+            let hues: std::collections::HashSet<u32> = w
+                .cells
+                .iter()
+                .map(|c| (c.genome.g[motes::HUE] * 50.0) as u32)
+                .collect();
+            let mean_gen = w.cells.iter().map(|c| c.generation as f64).sum::<f64>() / n as f64;
+            let line = serde_json::json!({
+                "step": w.steps, "time": w.time, "cells": n,
+                "births": w.ledger.births - b0, "deaths": w.ledger.deaths - d0,
+                "generation": mean_gen, "hue_bins": hues.len(),
+                "food": w.food.iter().sum::<f32>() / w.food.len() as f32,
+                "genes": genes,
+            });
+            b0 = w.ledger.births;
+            d0 = w.ledger.deaths;
+            writeln!(traj, "{line}").unwrap();
+        }
+        if w.steps % frame_every == 0 {
+            let img = image::RgbaImage::from_raw(320, 320, render(&w, 320)).unwrap();
+            enc.encode_frame(image::Frame::from_parts(
+                img,
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(120, 1),
+            ))
+            .unwrap();
+        }
+        if w.steps % snap_every == 0 {
+            std::fs::write(
+                out.join(format!("snap-{:07}.json", w.steps)),
+                serde_json::to_string(&w).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+    std::fs::write(out.join("final.json"), serde_json::to_string(&w).unwrap()).unwrap();
+    eprintln!(
+        "{}: {} steps in {:.0}s, {} cells",
+        out.display(),
+        w.steps,
+        t0.elapsed().as_secs_f32(),
+        w.cells.len()
+    );
 }
