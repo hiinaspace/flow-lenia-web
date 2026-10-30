@@ -1011,6 +1011,40 @@ mod tests {
     }
 }
 
+impl World {
+    /// Jet force each membrane particle of `c` is firing right now (fixed
+    /// sector plus receptor-driven), as the step computes it; for drawing.
+    pub fn jet_forces(&self, c: &Cell) -> Vec<f32> {
+        let g = &c.genome;
+        let m = g.n_mem();
+        let size = self.phys.size;
+        let grid = self.phys.grid;
+        let sample = |q: [f32; 2]| {
+            let x = ((q[0].rem_euclid(size)) / size * grid as f32) as usize % grid;
+            let y = ((q[1].rem_euclid(size)) / size * grid as f32) as usize % grid;
+            self.food[y * grid + x]
+        };
+        let fs: Vec<f32> = (0..m).map(|i| sample(c.pos[i])).collect();
+        let mean = fs.iter().sum::<f32>() / m as f32;
+        let spread = fs.iter().cloned().fold(f32::MIN, f32::max)
+            - fs.iter().cloned().fold(f32::MAX, f32::min);
+        let (thrust, jet, chemo) = (g.get(5), g.get(6) * std::f32::consts::TAU, g.get(7));
+        (0..m)
+            .map(|i| {
+                let ang = std::f32::consts::TAU * i as f32 / m as f32;
+                let w = (ang - jet).cos().max(0.0).powi(4);
+                let contrast = (fs[(i + m / 2) % m] - mean) / (0.5 * spread + 1e-4);
+                let sensed = (chemo * contrast.clamp(-1.0, 1.0)).max(0.0);
+                if self.phys.drive_gene {
+                    thrust * w + g.get(15) * sensed
+                } else {
+                    thrust * (w + sensed)
+                }
+            })
+            .collect()
+    }
+}
+
 /// What a run looked like over a window, from a few centroid samples.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Metrics {

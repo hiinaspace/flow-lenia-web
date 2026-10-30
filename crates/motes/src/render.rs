@@ -130,12 +130,15 @@ pub fn render(w: &World, side: usize) -> Vec<u8> {
         for i in 0..m {
             cv.tri(cen, pts[i], pts[(i + 1) % m], inside, 0.85);
         }
-        let thrust = c.genome.get(5);
-        let jet = c.genome.get(6) * std::f32::consts::TAU;
+        let jets = w.jet_forces(c);
         for i in 0..m {
-            let ang = std::f32::consts::TAU * i as f32 / m as f32;
-            let jw = (ang - jet).cos().max(0.0).powi(4) * (thrust / 8.0);
-            let col = if jw > 0.2 { [1.0, 0.75, 0.3] } else { rim };
+            // Rim colour fades to orange as the jet there pushes harder.
+            let t = (jets[i] / 1.5).clamp(0.0, 1.0);
+            let col = [
+                rim[0] + (1.0 - rim[0]) * t,
+                rim[1] + (0.6 - rim[1]) * t,
+                rim[2] + (0.15 - rim[2]) * t,
+            ];
             cv.line(pts[i], pts[(i + 1) % m], col, 0.95);
         }
         let bite = c.genome.get(13);

@@ -230,7 +230,7 @@ impl App {
         ui.label(
             egui::RichText::new(
                 "Each cell is a ring of particles held by springs and pressure: its inside. \
-                 Orange rim = active jet (it pushes the cell the other way). Dots inside are \
+                 Orange rim = a jet firing now, fixed or receptor-driven (it pushes the cell the other way). Dots inside are \
                  organelles; red ones bite neighbours. Brighter fill = fuller energy store; \
                  at its threshold the cell buds a mutated daughter.",
             )
@@ -343,19 +343,18 @@ impl App {
                 mesh.add_triangle(0, 1 + i, 1 + (i + 1) % m as u32);
             }
             painter.add(egui::Shape::mesh(mesh));
-            let thrust = c.genome.get(5);
-            let jet = c.genome.get(6) * std::f32::consts::TAU;
+            let jets = w.jet_forces(c);
             let rim: egui::Color32 = egui::ecolor::Hsva::new(hue, 0.35, 0.95, 1.0).into();
             let selected = self.selected == Some(c.id);
             for i in 0..m {
-                let ang = std::f32::consts::TAU * i as f32 / m as f32;
-                let jw = (ang - jet).cos().max(0.0).powi(4) * (thrust / 8.0);
                 let col = if selected {
                     egui::Color32::WHITE
-                } else if jw > 0.2 {
-                    egui::Color32::from_rgb(255, 190, 80)
                 } else {
-                    rim
+                    // Rim fades to orange as the jet there pushes harder.
+                    rim.lerp_to_gamma(
+                        egui::Color32::from_rgb(255, 150, 40),
+                        (jets[i] / 1.5).clamp(0.0, 1.0),
+                    )
                 };
                 painter.line_segment(
                     [pts[i], pts[(i + 1) % m]],

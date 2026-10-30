@@ -24,7 +24,7 @@ picks_n = opt('--picks', 6)
 steps = opt('--steps', 6000)
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-binary = opt('--bin', os.path.join(REPO, 'runs', 'bin', 'motes-drift'))
+binary = opt('--bin', os.path.join(REPO, 'runs', 'bin', 'motes-final'))
 findings = open(opt('--findings', '')).read() if '--findings' in sys.argv else ''
 os.makedirs(os.path.join(out, 'clips'), exist_ok=True)
 
