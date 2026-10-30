@@ -39,11 +39,13 @@ def late(rows, frac=0.2):
 
 
 summary = {'econ': {}, 'long': {}}
-econ_dir = os.path.join(root, 'econ')
-for name in sorted(os.listdir(econ_dir)) if os.path.isdir(econ_dir) else []:
-    rows = load(os.path.join(econ_dir, name))
-    if rows:
-        summary['econ'][name] = {'start': late(rows[:3], 1.0), 'end': late(rows)}
+# Each stage of the sweep lives in its own econ* directory; key worlds as stage/name.
+for stage in sorted(d for d in os.listdir(root) if d.startswith('econ') and os.path.isdir(os.path.join(root, d))):
+    for name in sorted(os.listdir(os.path.join(root, stage))):
+        rows = load(os.path.join(root, stage, name))
+        if rows:
+            phys = json.load(open(os.path.join(root, stage, name, 'phys.in.json')))
+            summary['econ'][f'{stage}/{name}'] = {'start': late(rows[:3], 1.0), 'end': late(rows), 'phys': phys}
 long_dir = os.path.join(root, 'long')
 for name in sorted(os.listdir(long_dir)) if os.path.isdir(long_dir) else []:
     rows = load(os.path.join(long_dir, name))
@@ -68,23 +70,30 @@ def spark(vals, w=220, h=36):
 
 
 parts = []
-if summary['econ']:
+STAGES = {
+    'econ': 'Stage 1: food growth × jet cost × patchiness, one strength gene for all jets',
+    'econ-drive': 'Stage 2: same, with a separate gene for receptor-driven jets',
+    'econ-drift': 'Stage 3: concentrated food patches that drift (fast regrowth)',
+    'econ-sparse': 'Stage 4: drifting patches, slower regrowth, lower drag',
+}
+for stage, title in STAGES.items():
+    names = [k for k in summary['econ'] if k.split('/')[0] == stage]
+    if not names:
+        continue
     rows = []
-    for name, v in summary['econ'].items():
-        g, t, p = name.split('_')
-        s, e = v['start'], v['end']
-        def d(k, fmt='{:.2f}'):
-            return f"{fmt.format(e[k])} <span class='delta'>({e[k] - s[k]:+.2f})</span>"
-        rows.append(f"<tr><td>{g[1:]}</td><td>{t[1:]}</td><td>{p[1:]}</td><td>{e['cells']:.0f}</td>"
-                    f"<td>{d('thrust')}</td><td>{d('chemotaxis')}</td><td>{d('bite')}</td><td>{d('radius')}</td>"
-                    f"<td>{e['generation']:.0f}</td></tr>")
-    parts.append('<h2>What each economy evolved</h2><p class="k">Each row is one world started from 300 random cells and run '
-                 '300k steps with mutation on. Values are population means over the last fifth of the run, with the change '
-                 'from the start in brackets. Thrust is jet strength (0–8), chemotaxis the receptor gain (−4 avoids food, +4 '
-                 'seeks it), bite the energy drained from touched cells (0–2), radius the body size.</p>'
-                 '<div class="tbl"><table><tr><th>Food growth</th><th>Jet cost</th><th>Patchiness</th><th>Cells</th>'
-                 '<th>Thrust</th><th>Chemotaxis</th><th>Bite</th><th>Radius</th><th>Generations</th></tr>'
-                 + ''.join(rows) + '</table></div>')
+    for key in names:
+        v = summary['econ'][key]
+        s, e, p = v['start'], v['end'], v['phys']
+        def d(k):
+            return f"{e[k]:.2f} <span class='delta'>({e[k] - s[k]:+.2f})</span>"
+        knobs = (f"growth {p['food_growth']} · jet cost {p['thrust_cost']} · patchiness {p['patchiness']}"
+                 f"{' · drift ' + str(p.get('patch_drift', 0)) if p.get('patch_drift') else ''}"
+                 f"{' · drag ' + str(p['drag_n']) if p['drag_n'] != 1.0 else ''}")
+        drive = d('drive') if p.get('drive_gene') else '—'
+        rows.append(f"<tr><td>{html.escape(knobs)}</td><td>{e['cells']:.0f}</td><td>{d('thrust')}</td><td>{drive}</td>"
+                    f"<td>{d('chemotaxis')}</td><td>{d('bite')}</td><td>{d('radius')}</td><td>{e['generation']:.0f}</td></tr>")
+    parts.append(f'<h3>{html.escape(title)}</h3><div class="tbl"><table><tr><th>World</th><th>Cells</th><th>Fixed jet</th>'
+                 '<th>Drive</th><th>Chemotaxis</th><th>Bite</th><th>Radius</th><th>Gen</th></tr>' + ''.join(rows) + '</table></div>')
 if summary['long']:
     cards = []
     for name, v in summary['long'].items():
