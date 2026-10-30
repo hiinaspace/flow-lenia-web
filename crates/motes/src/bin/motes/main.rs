@@ -26,6 +26,18 @@ fn main() {
         Some("search") => search::search(&args[1..]),
         Some("clip") => clip(&args[1..]),
         Some("evolve") => evolve(&args[1..]),
+        Some("measure") => {
+            // motes measure <world.json>...: metrics over 3000 steps from each saved state.
+            for p in &args[1..] {
+                let mut w: World =
+                    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+                let m = w.measure(3000, 12);
+                println!(
+                    "{}",
+                    serde_json::json!({"world": p, "metrics": m, "score": motes::score(&m)})
+                );
+            }
+        }
         _ => eprintln!(
             "usage: motes run <out-dir> [--seed S] [--cells N] [--steps S] [--frames F] [--side PX] [--phys file.json]"
         ),

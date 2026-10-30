@@ -110,6 +110,10 @@ pub struct Physics {
     /// the fixed jet's strength. Off for worlds saved before it existed.
     #[serde(default)]
     pub drive_gene: bool,
+    /// Speed at which food patches drift across the dish (world units per
+    /// time unit); 0 keeps them fixed.
+    #[serde(default)]
+    pub patch_drift: f32,
 }
 
 impl Default for Physics {
@@ -134,6 +138,7 @@ impl Default for Physics {
             mutation: 0.05,
             max_cells: 1500,
             drive_gene: false,
+            patch_drift: 0.0,
         }
     }
 }
@@ -233,11 +238,40 @@ pub struct World {
     pub food: Vec<f32>,
     /// Carrying capacity per field cell.
     pub cap: Vec<f32>,
+    /// Food patches: (x, y, radius) in world fractions, plus a unit drift
+    /// direction. Empty for worlds saved before patches could drift.
+    #[serde(default)]
+    pub blobs: Vec<[f32; 5]>,
     pub time: f64,
     pub steps: u64,
     pub next_id: u64,
     pub rng: Rng,
     pub ledger: Ledger,
+}
+
+/// Carrying capacity from the patches, moved along their drift directions
+/// by `shift` world fractions.
+fn capacity(phys: &Physics, blobs: &[[f32; 5]], shift: f32) -> Vec<f32> {
+    let g = phys.grid;
+    let mut cap = vec![0f32; g * g];
+    for y in 0..g {
+        for x in 0..g {
+            let (u, v) = ((x as f32 + 0.5) / g as f32, (y as f32 + 0.5) / g as f32);
+            let mut b = 0f32;
+            for bl in blobs {
+                let dx = wrap(u - (bl[0] + shift * bl[3]), 1.0);
+                let dy = wrap(v - (bl[1] + shift * bl[4]), 1.0);
+                b += (-(dx * dx + dy * dy) / (bl[2] * bl[2])).exp();
+            }
+            cap[y * g + x] = b.min(1.5);
+        }
+    }
+    let mean_b = cap.iter().sum::<f32>() / cap.len() as f32;
+    for c in &mut cap {
+        let patchy = *c / mean_b.max(1e-6);
+        *c = phys.food_cap * ((1.0 - phys.patchiness) + phys.patchiness * patchy);
+    }
+    cap
 }
 
 fn wrap(d: f32, size: f32) -> f32 {
@@ -249,35 +283,27 @@ impl World {
     /// uniformly) and a food field near capacity.
     pub fn new(phys: Physics, seed: u64, n: usize, seed_genome: Option<&Genome>) -> Self {
         let mut rng = Rng(seed);
-        let g = phys.grid;
         // Capacity: smooth random blobs, mixed with a uniform floor by patchiness.
-        let mut cap = vec![0f32; g * g];
-        let blobs: Vec<(f32, f32, f32)> = (0..12)
-            .map(|_| (rng.f32(), rng.f32(), 0.05 + 0.15 * rng.f32()))
+        let blobs: Vec<[f32; 5]> = (0..12)
+            .map(|_| {
+                let a = rng.f32() * std::f32::consts::TAU;
+                [
+                    rng.f32(),
+                    rng.f32(),
+                    0.05 + 0.15 * rng.f32(),
+                    a.cos(),
+                    a.sin(),
+                ]
+            })
             .collect();
-        for y in 0..g {
-            for x in 0..g {
-                let (u, v) = ((x as f32 + 0.5) / g as f32, (y as f32 + 0.5) / g as f32);
-                let mut b = 0f32;
-                for &(bx, by, r) in &blobs {
-                    let dx = wrap(u - bx, 1.0);
-                    let dy = wrap(v - by, 1.0);
-                    b += (-(dx * dx + dy * dy) / (r * r)).exp();
-                }
-                cap[y * g + x] = b.min(1.5);
-            }
-        }
-        let mean_b = cap.iter().sum::<f32>() / cap.len() as f32;
-        for c in &mut cap {
-            let patchy = *c / mean_b.max(1e-6);
-            *c = phys.food_cap * ((1.0 - phys.patchiness) + phys.patchiness * patchy);
-        }
+        let cap = capacity(&phys, &blobs, 0.0);
         let food = cap.clone();
         let mut w = Self {
             phys,
             cells: vec![],
             food,
             cap,
+            blobs,
             time: 0.0,
             steps: 0,
             next_id: 1,
@@ -757,7 +783,11 @@ impl World {
             }
         }
 
-        // 6. Field: diffusion and regrowth toward capacity.
+        // 6. Field: drifting patches, diffusion, and regrowth toward capacity
+        //    (food above a moved-away capacity decays, as heat).
+        if p.patch_drift > 0.0 && !self.blobs.is_empty() && self.steps.is_multiple_of(50) {
+            self.cap = capacity(&p, &self.blobs, p.patch_drift * self.time as f32 / p.size);
+        }
         let g = p.grid;
         let mut next = self.food.clone();
         let dcoef = (p.food_diffusion * dt).min(0.2);
@@ -771,10 +801,14 @@ impl World {
                 next[i] += dcoef * (l + r + u + d - 4.0 * self.food[i]);
                 let f = next[i];
                 let cap = self.cap[i];
-                if cap > 0.0 {
+                if cap > 0.0 && f < cap {
                     let grow = (p.food_growth * (f + 0.02 * cap) * (1.0 - f / cap) * dt).max(0.0);
                     next[i] += grow;
                     self.ledger.grown += (grow * area) as f64;
+                } else if f > cap && p.patch_drift > 0.0 {
+                    let decay = p.food_growth * (f - cap) * dt;
+                    next[i] -= decay;
+                    self.ledger.heat += (decay * area) as f64;
                 }
             }
         }
@@ -807,6 +841,20 @@ mod tests {
             w.ledger.heat
         );
         assert!(w.ledger.births + w.ledger.deaths > 0);
+    }
+
+    #[test]
+    fn energy_is_accounted_with_drifting_patches() {
+        let mut phys = Physics::default();
+        phys.patch_drift = 1.0;
+        phys.drive_gene = true;
+        let mut w = World::new(phys, 3, 120, None);
+        let e0 = w.total_energy();
+        for _ in 0..2000 {
+            w.step();
+        }
+        let err = (e0 + w.ledger.grown - w.ledger.heat - w.total_energy()).abs() / e0;
+        assert!(err < 1e-4, "rel err {err}");
     }
 
     #[test]
