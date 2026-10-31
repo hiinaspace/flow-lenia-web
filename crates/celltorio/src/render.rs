@@ -42,7 +42,7 @@ pub fn oklab(l: f32, a: f32, b: f32) -> C3 {
     })
 }
 
-fn hue(l: f32, chroma: f32, degrees: f32) -> C3 {
+pub fn hue(l: f32, chroma: f32, degrees: f32) -> C3 {
     let r = degrees.to_radians();
     oklab(l, chroma * r.cos(), chroma * r.sin())
 }
@@ -59,7 +59,7 @@ pub fn item_colour(item: Item) -> C3 {
     }
 }
 
-fn mix(a: C3, b: C3, t: f32) -> C3 {
+pub fn mix(a: C3, b: C3, t: f32) -> C3 {
     [
         a[0] + (b[0] - a[0]) * t,
         a[1] + (b[1] - a[1]) * t,
@@ -67,7 +67,7 @@ fn mix(a: C3, b: C3, t: f32) -> C3 {
     ]
 }
 
-fn noise(x: f32, y: f32) -> f32 {
+pub fn noise(x: f32, y: f32) -> f32 {
     let f = |x: f32, y: f32| ((x * 127.1 + y * 311.7).sin() * 43_758.547).fract().abs();
     let (ix, iy) = (x.floor(), y.floor());
     let (u, v) = (x - ix, y - iy);
@@ -88,6 +88,10 @@ impl Canvas {
         }
     }
 
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
     pub fn rgb8(&self) -> Vec<u8> {
         self.px
             .iter()
@@ -95,7 +99,7 @@ impl Canvas {
             .collect()
     }
 
-    fn blend(&mut self, x: usize, y: usize, c: C3, a: f32) {
+    pub fn blend(&mut self, x: usize, y: usize, c: C3, a: f32) {
         if a > 0.0 {
             let p = &mut self.px[y * self.w + x];
             *p = mix(*p, c, a.min(1.0));
@@ -103,7 +107,7 @@ impl Canvas {
     }
 
     /// A round-ended line in world units; a point when a == b.
-    fn capsule(&mut self, a: [f32; 2], b: [f32; 2], radius: f32, c: C3, alpha: f32) {
+    pub fn capsule(&mut self, a: [f32; 2], b: [f32; 2], radius: f32, c: C3, alpha: f32) {
         let s = self.scale;
         let (ax, ay, bx, by, r) = (a[0] * s, a[1] * s, b[0] * s, b[1] * s, radius * s);
         let x0 = (ax.min(bx) - r - 1.0).max(0.0) as usize;
@@ -122,7 +126,7 @@ impl Canvas {
         }
     }
 
-    fn disc(&mut self, p: [f32; 2], radius: f32, c: C3, alpha: f32) {
+    pub fn disc(&mut self, p: [f32; 2], radius: f32, c: C3, alpha: f32) {
         self.capsule(p, p, radius, c, alpha);
     }
 
@@ -140,7 +144,7 @@ impl Canvas {
     }
 
     /// Even-odd fill with three scan samples per row.
-    fn polygon(&mut self, pts: &[[f32; 2]], c: C3, alpha: f32) {
+    pub fn polygon(&mut self, pts: &[[f32; 2]], c: C3, alpha: f32) {
         let s = self.scale;
         let ys = pts.iter().map(|p| p[1] * s);
         let y0 = ys.clone().fold(f32::MAX, f32::min).max(0.0) as usize;

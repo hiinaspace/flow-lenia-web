@@ -12,6 +12,8 @@ use celltorio::scenes::{
     BeltReport, Check, add_city, belt_report, burner_city, checks, pollution_profile,
 };
 use celltorio::soft::Soft;
+use celltorio::sprawl::{Sprawl, big_garden, garden};
+use celltorio::sprawl_draw::{Backdrop, draw as draw_sprawl};
 use celltorio::{Act, Channel, TPS, World};
 use serde_json::json;
 
@@ -31,11 +33,264 @@ fn main() {
             }
         }
         Some("still") => still(&args[1], args.get(2).map_or(120.0, |s| s.parse().unwrap())),
+        Some("sprawl") => sprawl(&args[1..]),
         Some("video") => video(&args[1], args.get(2).map_or("baseline", String::as_str)),
         _ => eprintln!(
             "celltorio check | sweep | bench | still <out.png> [t] | video <out.mp4> [scene]"
         ),
     }
+}
+
+/// sprawl run <seconds> [seed] | still <out.png> <seconds> [seed] | video <out.mp4> <scene> [seed]
+fn sprawl(args: &[String]) {
+    let seed = |i: usize| args.get(i).map_or(1, |s| s.parse().unwrap());
+    let make = if std::env::var_os("SPRAWL_BIG").is_some() {
+        big_garden
+    } else {
+        garden
+    };
+    match args.first().map(String::as_str) {
+        Some("run") => {
+            let mut s = make(seed(2));
+            let seconds: u64 = args[1].parse().unwrap();
+            let mut last = 0;
+            let t0 = Instant::now();
+            for t in 1..=seconds * TPS as u64 {
+                s.step();
+                if t % (30 * TPS as u64) == 0 {
+                    s.balance().unwrap();
+                    let taken = s.labs[0].taken;
+                    println!(
+                        "{}",
+                        json!({"t": t / TPS as u64, "counts": s.counts(), "seeds": s.seeds.len(), "tips": s.tips.len(),
+                            "motes": s.motes.len(), "packs_per_s": (taken - last) as f64 / 30.0, "taken": taken,
+                            "vein": s.vein_length(0.06), "mst": s.mst(), "ms_per_tick": t0.elapsed().as_secs_f64() * 1000.0 / t as f64})
+                    );
+                    last = taken;
+                }
+            }
+            println!(
+                "{}",
+                json!({"clog": s.tally.deaths_clog, "starve": s.tally.deaths_starve, "empty": s.tally.deaths_empty,
+                    "births": s.tally.births, "seeds_lost": s.tally.seeds_lost, "rotted": s.tally.rotted})
+            );
+        }
+        Some("still") => {
+            let mut s = make(seed(3));
+            let seconds: u64 = args[2].parse().unwrap();
+            for _ in 0..seconds * TPS as u64 {
+                s.step();
+            }
+            let mut c = Canvas::new(s.size, 14.0);
+            let bg = Backdrop::new(&c);
+            draw_sprawl(&mut c, &bg, &s);
+            image::save_buffer(
+                &args[1],
+                &c.rgb8(),
+                c.w as u32,
+                c.h as u32,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        }
+        Some("check") => sprawl_check(),
+        Some("video") => sprawl_video(&args[1], &args[2], seed(3)),
+        _ => eprintln!("sprawl run | still | video"),
+    }
+}
+
+/// What happens to a grown colony, when, and how long to keep filming.
+fn sprawl_scene(name: &str, s: &mut Sprawl, t: u64) -> u64 {
+    match name {
+        "grow" => {}
+        // The lab goes and a new one opens across the map: veins should follow.
+        "lab-move" => {
+            if t == 1800 {
+                s.labs[0].open = false;
+                s.lab([60.0, 30.0], 30);
+            }
+        }
+        // The lab shuts for five minutes; clogging should run back up the chain.
+        "lab-shut" => {
+            if t == 1800 {
+                s.labs[0].open = false;
+            }
+            if t == 2100 {
+                s.labs[0].open = true;
+            }
+        }
+        // The nearest iron runs out.
+        "iron-out" => {
+            if t == 1800 {
+                s.patches[3].amount = 0;
+            }
+        }
+        _ => panic!("unknown scene {name}"),
+    }
+    if name == "grow" { 2400 } else { 3000 }
+}
+
+/// Several seeds of the grown colony, then each disturbance on two seeds. Parallel,
+/// as each is independent.
+fn sprawl_check() {
+    let tps = TPS as u64;
+    let names = [
+        "coal drill",
+        "iron drill",
+        "copper drill",
+        "iron furnace",
+        "copper furnace",
+        "gear",
+        "science",
+    ];
+    let grown = |seed: u64| -> String {
+        let mut s = big_garden(seed);
+        let (mut mark, mut held) = (0, vec![]);
+        for t in 1..=2400 * tps {
+            s.step();
+            if t == 2100 * tps {
+                mark = s.labs[0].taken;
+            }
+            if t > 2100 * tps && t % (30 * tps) == 0 {
+                held.push(s.counts());
+            }
+        }
+        s.balance().unwrap();
+        let rate = (s.labs[0].taken - mark) as f64 / 300.0;
+        let ideal = celltorio::sprawl::ideal(rate);
+        let made: u64 = s.tally.created.iter().map(|v| *v as u64).sum();
+        let rot: u64 = s.tally.rotted.iter().map(|v| *v as u64).sum();
+        let mut out = format!(
+            "seed {seed}: {rate:.2} packs/s, {} machines, vein {:.0} / MST {:.0} = {:.2}, items rotted {:.1}% of made, {} on the ground\n",
+            s.orgs.len(),
+            s.vein_length(0.06),
+            s.mst(),
+            s.vein_length(0.06) / s.mst(),
+            100.0 * rot as f64 / made as f64,
+            s.motes.len()
+        );
+        for (k, name) in names.iter().enumerate() {
+            let mean = held.iter().map(|c| c[k] as f64).sum::<f64>() / held.len() as f64;
+            out += &format!(
+                "    {name:<15} {mean:>5.1} vs {:>5.1} ideal at this rate\n",
+                ideal[k]
+            );
+        }
+        out
+    };
+    let disturbed = |scene: &str, seed: u64| -> String {
+        let mut s = big_garden(seed);
+        let seconds = sprawl_scene(scene, &mut s, 0);
+        let mut last = 0;
+        let mut out = String::new();
+        for t in 0..seconds * tps {
+            if t % tps == 0 {
+                sprawl_scene(scene, &mut s, t / tps);
+            }
+            s.step();
+            if t > 0 && t % (120 * tps) == 0 {
+                let taken: u64 = s.labs.iter().map(|l| l.taken).sum();
+                if t / tps >= 1680 {
+                    let d = s.tally.deaths_clog.iter().sum::<u32>();
+                    let e = s.tally.deaths_starve.iter().sum::<u32>()
+                        + s.tally.deaths_empty.iter().sum::<u32>();
+                    out += &format!(
+                        "{scene} seed {seed} t={} {:.2} packs/s {:?} clog deaths {d} starve/empty {e} vein {:.0} items {}\n",
+                        t / tps,
+                        (taken - last) as f64 / 120.0,
+                        s.counts(),
+                        s.vein_length(0.06),
+                        s.motes.len()
+                    );
+                }
+                last = taken;
+            }
+        }
+        s.balance().unwrap();
+        out
+    };
+    std::thread::scope(|sc| {
+        let a: Vec<_> = (1..=6u64)
+            .map(|seed| sc.spawn(move || grown(seed)))
+            .collect();
+        let b: Vec<_> = ["lab-move", "lab-shut", "iron-out"]
+            .iter()
+            .flat_map(|name| [1u64, 2].map(|seed| (*name, seed)))
+            .map(|(name, seed)| sc.spawn(move || disturbed(name, seed)))
+            .collect();
+        for h in a.into_iter().chain(b) {
+            print!("{}", h.join().unwrap());
+        }
+    });
+}
+
+fn sprawl_video(out: &str, name: &str, seed: u64) {
+    let mut s = big_garden(seed);
+    let seconds = sprawl_scene(name, &mut s, 0);
+    let mut c = Canvas::new(s.size, 8.0);
+    let bg = Backdrop::new(&c);
+    let mut ff = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+        ])
+        .arg(format!("{}x{}", c.w, c.h))
+        .args([
+            "-r", "30", "-i", "-", "-c:v", "libx264", "-crf", "23", "-preset", "medium",
+            "-pix_fmt", "yuv420p",
+        ])
+        .arg(out)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("ffmpeg");
+    let pipe = ff.stdin.as_mut().unwrap();
+    // 20x realtime: 40 minutes becomes two.
+    let every = 40;
+    let mut last = 0u64;
+    for t in 0..seconds * TPS as u64 {
+        if t % TPS as u64 == 0 {
+            sprawl_scene(name, &mut s, t / TPS as u64);
+        }
+        s.step();
+        if t % every == 0 {
+            draw_sprawl(&mut c, &bg, &s);
+            let taken: u64 = s.labs.iter().map(|l| l.taken).sum();
+            let cn = s.counts();
+            let line = format!(
+                "T={}S  PACKS={taken}  DRILLS={}  FURNACES={}  GEARS={}  SCIENCE={}  ITEMS={}",
+                t / TPS as u64,
+                cn[0] + cn[1] + cn[2],
+                cn[3] + cn[4],
+                cn[5],
+                cn[6],
+                s.motes.len()
+            );
+            c.text(7, 7, 2, &line, [0.0; 3]);
+            c.text(6, 6, 2, &line, [0.95; 3]);
+            pipe.write_all(&c.rgb8()).unwrap();
+        }
+        if t % (60 * TPS as u64) == 0 {
+            let taken: u64 = s.labs.iter().map(|l| l.taken).sum();
+            println!(
+                "{}",
+                json!({"t": t / TPS as u64, "counts": s.counts(), "motes": s.motes.len(), "per_s": (taken - last) as f64 / 60.0, "vein": s.vein_length(0.06), "mst": s.mst()})
+            );
+            last = taken;
+        }
+    }
+    drop(ff.stdin.take());
+    ff.wait().unwrap();
+    s.balance().unwrap();
+    println!(
+        "{}",
+        json!({"clog": s.tally.deaths_clog, "starve": s.tally.deaths_starve, "empty": s.tally.deaths_empty, "births": s.tally.births, "seeds_lost": s.tally.seeds_lost, "rotted": s.tally.rotted})
+    );
 }
 
 fn check() {

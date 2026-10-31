@@ -9,6 +9,8 @@
 pub mod render;
 pub mod scenes;
 pub mod soft;
+pub mod sprawl;
+pub mod sprawl_draw;
 
 pub const TPS: f64 = 60.0;
 pub const N_ITEMS: usize = 7;

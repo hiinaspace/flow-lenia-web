@@ -83,3 +83,60 @@ isn't included. A 2644-entity Factorio save ran at 0.088 ms/tick, for comparison
 | Pollution on 2-tile cells, D matched | Fable | Adopted; floor rule measured from the game |
 | Biters out of the first vignette | Fable | Adopted |
 | Kill the mod idea | Fable | Rejected: `local_effect` works; it's S's call |
+
+# Sprawl
+
+The same chain with nothing placed: the recipes and rates above, on a world where
+machines arrive as seeds and veins grow from traffic. It's a separate module, so the
+checks above still describe the greybox. Same integer ledger, checked at every report.
+
+    nix-shell --run 'cargo run --release -p viewer --bin sprawl-view'
+    nix-shell --run 'cargo run --release -p celltorio -- sprawl check'
+    nix-shell -p ffmpeg --run './target/release/celltorio sprawl video out.mp4 grow 1'
+
+Scenes: `grow`, `lab-shut`, `lab-move`, `iron-out`.
+
+| Rule | How it works | Borrowed from |
+|---|---|---|
+| Routing | Items walk down a travel-time map to whoever is hungry, re-solved about once a second | Avoids stale trails, the main pheromone failure |
+| Veins | Full tube is 4-20x faster than bare ground, depending on how rough the ground is; items prefer it, so flows merge | Desire paths (Foundation), Physarum |
+| Thickening | Traffic adds tube, saturating; tube decays; thin tube loses a flat amount too | Tero 2010; mycelial recycling |
+| Piles | Stuck items push tube towards where they want to go and send out tips | S's rule; hyphal tips |
+| Settling | A seed burns a reserve; it accepts worse sites as the reserve falls, then cures and is fixed | Barnacle larvae (Elkin 2007) |
+| Site quality | Travel time to each input, so a vein makes a far source close | |
+| Budding | A queue at the mouth fills a larder; a full larder leaves as a seed carrying those items | S's rule |
+| Overproduction | Nobody buds while their product lies unused, anywhere | Systemic repression in roots (Lima 2010) |
+| Death | Output stuck 90 s, or starved 150 s; the body returns to the ground as items | S's rule |
+| Back-pressure | With no taker anywhere, a machine holds its output | Factorio |
+
+Notes on sources are in `research_notes/Organic logistics/` (local, untracked).
+
+## Results, 200x120 tiles, lab wants 2 packs/s, 40 min
+
+| Seed | Packs/s | Machines | Vein / MST | Items rotted |
+|--:|--:|--:|--:|--:|
+| 1 | 1.24 | 96 | 1.44 | 18% |
+| 2 | 1.31 | 88 | 1.87 | 26% |
+| 3 | 1.38 | 83 | 1.61 | 21% |
+| 4 | 1.48 | 111 | 1.75 | 11% |
+| 5 | 1.52 | 117 | 1.54 | 8% |
+| 6 | 1.57 | 137 | 1.63 | 10% |
+
+Physarum's tuned networks reach 1.05-1.56 x MST (Tero 2010), for scale.
+
+Machine counts overshoot the recipe ratio: coal drills are about 5x what the rate needs, gears 1.5-9x, and
+furnaces 1-2x. Science and iron and copper drills land closer. Nothing kills coal drills, as coal is always wanted
+somewhere, so surplus rots instead of clogging. This is the main known fault.
+
+Disturbances at 30 min, two seeds each, read from the check output:
+
+| Scene | Seed | What happens | At the end of the run |
+|---|--:|---|---|
+| `lab-shut` for 5 min | 1 | 40 clog deaths run up the chain | 0.97 packs/s and climbing |
+| `lab-shut` for 5 min | 2 | 34 clog deaths | 1.64 packs/s |
+| `lab-move` | 1 | Output dips to 0.76, about 12 min to recover | 1.25 packs/s |
+| `lab-move` | 2 | Was in a slump at the move; recovers | 1.36 packs/s |
+| `iron-out` | 1 | Falls to 0.26, then drills arrive at the far patch | 1.23 packs/s |
+| `iron-out` | 2 | Doesn't recover in 20 min | 0.04 packs/s |
+
+Speed, one core, no rendering: about 1.3 ms/tick at 25 min with 79 machines and 2445 items, so about 13x realtime.
