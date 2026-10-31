@@ -13,12 +13,17 @@ use crate::{
     N_ITEMS, RED_SCIENCE, Recipe, Status, Stock, TPS,
 };
 
+pub mod colony;
+pub use colony::{Craft, Killer, Orders, Player, Research, TECHS};
+
 pub const CELL: f32 = 0.5;
 const COAL_J: f64 = 4e6;
 /// Yellow belt speed, tiles per second.
 const BELT: f32 = 1.875;
 /// An inserter's swing: one item in or out of a mouth.
 const MOUTH: u32 = 72;
+/// A thrown spore, tiles per second.
+const FLY: f32 = 14.0;
 /// Items per cell that count as a full lane.
 const LANE: f32 = 0.25;
 /// Traffic kept per half second, about a ten second memory, and what a steady
@@ -148,6 +153,8 @@ pub struct Params {
     /// Closest two items get, of the same kind and of different kinds.
     pub gap_own: f32,
     pub gap_other: f32,
+    /// Items rotting per 30 s that make a lab act.
+    pub waste_per_30s: u32,
 }
 
 impl Default for Params {
@@ -181,6 +188,7 @@ impl Default for Params {
             ridge: 0.25,
             gap_own: 0.3,
             gap_other: 0.42,
+            waste_per_30s: 15,
         }
     }
 }
@@ -208,6 +216,9 @@ pub struct Root {
 }
 
 pub struct Org {
+    pub id: u32,
+    /// Smoothed share of its time spent working.
+    pub util: f32,
     pub kind: usize,
     pub pos: [f32; 2],
     pub input: Stock,
@@ -282,6 +293,7 @@ impl Org {
 pub enum Stage {
     Crawl,
     Cure(u32),
+    Fly([f32; 2]),
 }
 
 pub struct Seed {
@@ -312,6 +324,8 @@ pub struct Lab {
     pub cool: u32,
     pub taken: u64,
     pub last_taken: u64,
+    /// Packs put by for casting.
+    pub bank: u32,
 }
 
 /// A travel-time map to everyone wanting or making one item. `T` is infinite
@@ -349,6 +363,7 @@ pub struct Tally {
     pub deaths_starve: [u32; 7],
     pub deaths_empty: [u32; 7],
     pub seeds_lost: [u32; 7],
+    pub deaths_killed: [u32; 7],
 }
 
 pub struct Sprawl {
@@ -376,6 +391,15 @@ pub struct Sprawl {
     /// (tick, kind) for seeds the first lab lays, and how often a lost kind returns.
     pub eggs: Vec<(u64, usize)>,
     pub relay: u32,
+    pub research: Research,
+    pub players: Vec<Player>,
+    pub killers: Vec<Killer>,
+    /// Ticks between packs for a lab the player builds.
+    pub lab_every: u32,
+    /// Spores cast by labs, per kind.
+    pub casts: [u32; 7],
+    rot_seen: Stock,
+    next_id: u32,
     head: Vec<u32>,
     scratch: Vec<f32>,
     scratch_tint: Vec<[f32; 3]>,
@@ -433,6 +457,13 @@ impl Sprawl {
             tally: Tally::default(),
             eggs: vec![],
             relay: 30,
+            research: Research::off(),
+            players: vec![],
+            killers: vec![],
+            lab_every: 300,
+            casts: [0; 7],
+            rot_seen: [0; N_ITEMS],
+            next_id: 0,
             head: vec![u32::MAX; n],
             scratch: vec![0.0; n],
             scratch_tint: vec![[0.0; 3]; n],
@@ -463,6 +494,7 @@ impl Sprawl {
             cool: 0,
             taken: 0,
             last_taken: 0,
+            bank: 0,
         });
         self.labs.len() - 1
     }
@@ -547,6 +579,15 @@ impl Sprawl {
         for k in &self.seeds {
             add(&mut s, &k.cargo);
         }
+        for p in &self.players {
+            add(&mut s, &p.inv);
+        }
+        for l in &self.labs {
+            s[Item::Red as usize] += l.bank;
+        }
+        for k in &self.killers {
+            s[Item::Red as usize] += k.cargo;
+        }
         s
     }
 
@@ -569,8 +610,10 @@ impl Sprawl {
         self.hash();
         self.solve_next();
         self.step_motes();
+        self.step_players();
         self.step_orgs();
         self.step_labs();
+        self.step_casting();
         self.step_seeds();
         self.step_tips();
         self.step_eggs();
@@ -633,6 +676,11 @@ impl Sprawl {
                     if l.open {
                         foot(&mut sources, l.pos, l.size / 2.0);
                     }
+                }
+            }
+            for p in &self.players {
+                if p.wants[item as usize] > 0 {
+                    foot(&mut sources, p.p, 1.0);
                 }
             }
         } else {
@@ -918,6 +966,7 @@ impl Sprawl {
     fn step_orgs(&mut self) {
         let tps = TPS as u32;
         let cut = self.tick;
+        let boost = self.mining_boost();
         for i in 0..self.orgs.len() {
             self.orgs[i].age += 1;
             self.orgs[i].since_bud += 1;
@@ -974,8 +1023,10 @@ impl Sprawl {
                 self.tally.consumed[Item::Coal as usize] += 1;
             }
             let powered = !o.burns() || o.energy > 0.0;
+            let working = (o.running && powered) as u32 as f32;
+            o.util += (working - o.util) / (120.0 * TPS as f32);
             if o.running && powered {
-                o.progress += k.speed;
+                o.progress += k.speed * if k.class == Class::Drill { boost } else { 1.0 };
                 if o.burns() {
                     o.energy -= k.watts / TPS;
                 }
@@ -1198,6 +1249,17 @@ impl Sprawl {
 
     fn step_labs(&mut self) {
         for i in 0..self.labs.len() {
+            let (pos, reach) = (self.labs[i].pos, self.labs[i].size / 2.0 + 0.9);
+            // Once it can cast, a lab with a queue at its door puts packs by.
+            if self.research.has(colony::SPORES)
+                && self.labs[i].open
+                && self.labs[i].bank < 8
+                && self.tick.is_multiple_of(60)
+                && let Some(j) = self.nearest(pos, reach, Item::Red)
+            {
+                self.motes[j].dead = true;
+                self.labs[i].bank += 1;
+            }
             if self.labs[i].cool > 0 {
                 self.labs[i].cool -= 1;
                 continue;
@@ -1205,7 +1267,6 @@ impl Sprawl {
             if !self.labs[i].open {
                 continue;
             }
-            let (pos, reach) = (self.labs[i].pos, self.labs[i].size / 2.0 + 0.9);
             if let Some(j) = self.nearest(pos, reach, Item::Red) {
                 self.motes[j].dead = true;
                 self.tally.consumed[Item::Red as usize] += 1;
@@ -1214,6 +1275,7 @@ impl Sprawl {
                 l.cool = l.every;
                 l.taken += 1;
                 l.last_taken = tick;
+                self.add_pack();
             }
         }
     }
@@ -1255,6 +1317,19 @@ impl Sprawl {
                     done.push(i);
                 } else {
                     self.seeds[i].stage = Stage::Cure(t - 1);
+                }
+                continue;
+            }
+            // Thrown: an arc over everything, then it searches on foot.
+            if let Stage::Fly(to) = stage {
+                let l = dist(to, p);
+                let s = &mut self.seeds[i];
+                if l < 0.5 {
+                    s.stage = Stage::Crawl;
+                } else {
+                    let step = (FLY * dt).min(l);
+                    s.v = [(to[0] - p[0]) / l, (to[1] - p[1]) / l];
+                    s.p = [p[0] + s.v[0] * step, p[1] + s.v[1] * step];
                 }
                 continue;
             }
@@ -1364,7 +1439,10 @@ impl Sprawl {
         let patch = patch.flatten();
         let roots = self.grow_roots(s.p, k.size, if k.class == Class::Drill { 9 } else { 6 });
         self.tally.births[s.kind] += 1;
+        self.next_id += 1;
         self.orgs.push(Org {
+            id: self.next_id,
+            util: 0.5,
             kind: s.kind,
             pos: s.p,
             input: [0; N_ITEMS],
@@ -1619,6 +1697,16 @@ impl Sprawl {
         self.motes.retain(|m| !m.dead);
     }
 
+    /// The way towards whoever makes an item, as far as the map reaches.
+    pub fn scent(&self, item: Item, p: [f32; 2]) -> Option<[f32; 2]> {
+        Self::flow(&self.supply[item as usize], self.w, self.h, p)
+    }
+
+    /// The way towards whoever wants an item.
+    pub fn scent_of_need(&self, item: Item, p: [f32; 2]) -> Option<[f32; 2]> {
+        Self::flow(&self.demand[item as usize], self.w, self.h, p)
+    }
+
     /// Sever whatever tube is under a point, as a hand would.
     pub fn cut(&mut self, p: [f32; 2], radius: f32) {
         let r = (radius / CELL).ceil() as i32;
@@ -1824,6 +1912,24 @@ pub fn big_garden(seed: u64) -> Sprawl {
         (100 * sec, 6),
     ];
     s.params.seed_fuel = 180.0;
+    s
+}
+
+/// Nothing placed and no lab: one constructor cell on open ground. Research and
+/// the rest of the factory are up to whatever is driving it.
+pub fn frontier(seed: u64) -> Sprawl {
+    let mut s = Sprawl::new([200.0, 120.0], Params::default(), seed);
+    // A starting area with everything close, then richer ground to expand to.
+    s.patch([78.0, 44.0], 10.0, Item::IronOre, 25_000);
+    s.patch([122.0, 46.0], 9.0, Item::Coal, 20_000);
+    s.patch([102.0, 84.0], 9.0, Item::CopperOre, 20_000);
+    s.patch([22.0, 22.0], 15.0, Item::IronOre, 300_000);
+    s.patch([178.0, 20.0], 14.0, Item::CopperOre, 200_000);
+    s.patch([24.0, 100.0], 13.0, Item::Coal, 200_000);
+    s.patch([176.0, 100.0], 13.0, Item::IronOre, 200_000);
+    s.params.seed_fuel = 180.0;
+    s.relay = 0;
+    s.research = Research::fresh();
     s
 }
 

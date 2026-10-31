@@ -2,7 +2,7 @@
 
 use crate::Status;
 use crate::render::{Canvas, hue, item_colour, mix, noise};
-use crate::sprawl::{CELL, KINDS, Org, Sprawl, Stage};
+use crate::sprawl::{CELL, KINDS, Org, Player, Sprawl, Stage};
 
 type C3 = [f32; 3];
 
@@ -255,6 +255,51 @@ fn draw_org(c: &mut Canvas, s: &Sprawl, o: &Org, t: f32) {
     }
 }
 
+fn draw_player(c: &mut Canvas, p: &Player, t: f32) {
+    // A big amoeba, stretched along its travel, with its inventory visible inside.
+    let speed = p.v[0].hypot(p.v[1]);
+    let stretch = [p.p[0] - p.v[0] * 0.25, p.p[1] - p.v[1] * 0.25];
+    let body = hue(0.84, 0.09, 200.0);
+    c.capsule(stretch, p.p, 1.1, [0.02, 0.04, 0.05], 0.5);
+    c.polygon(
+        &blob(p.p, 1.6 + 0.04 * speed, p.phase, t * 2.0, 0.0, 3.0),
+        [0.03, 0.05, 0.06],
+        0.8,
+    );
+    c.polygon(
+        &blob(p.p, 1.4 + 0.04 * speed, p.phase, t * 2.0, 0.0, 3.0),
+        body,
+        0.92,
+    );
+    c.disc(p.p, 0.5, hue(0.35, 0.09, 230.0), 1.0);
+    let mut held = vec![];
+    for it in crate::ITEMS {
+        for _ in 0..p.inv[it as usize].min(12) {
+            held.push(it);
+        }
+    }
+    for (n, it) in held.iter().enumerate() {
+        let a = n as f32 * 2.399 + t * 0.7 + p.phase;
+        let r = 0.55 + 0.55 * (n as f32 / held.len().max(1) as f32).sqrt();
+        c.disc(
+            [p.p[0] + a.cos() * r, p.p[1] + a.sin() * r],
+            0.11,
+            item_colour(*it),
+            1.0,
+        );
+    }
+    if p.mining {
+        let a = t * 9.0;
+        c.capsule(
+            p.p,
+            [p.p[0] + a.cos() * 2.0, p.p[1] + a.sin() * 2.0],
+            0.07,
+            [1.0, 0.95, 0.8],
+            0.8,
+        );
+    }
+}
+
 pub fn draw(c: &mut Canvas, bg: &Backdrop, s: &Sprawl) {
     debug_assert_eq!(bg.w, c.w);
     c.px.copy_from_slice(&bg.px);
@@ -291,15 +336,40 @@ pub fn draw(c: &mut Canvas, bg: &Backdrop, s: &Sprawl) {
         );
         c.disc(l.pos, 0.6, hue(0.72, 0.1, 320.0), 0.9);
     }
+    for k in &s.killers {
+        // Spiked and pale, so it can't be mistaken for anything that builds.
+        let spin = t * 6.0 + k.phase;
+        for n in 0..6 {
+            let a = n as f32 / 6.0 * std::f32::consts::TAU + spin;
+            c.capsule(
+                k.p,
+                [k.p[0] + a.cos() * 1.1, k.p[1] + a.sin() * 1.1],
+                0.07,
+                [0.95, 0.9, 0.75],
+                0.9,
+            );
+        }
+        c.disc(k.p, 0.42, [0.12, 0.03, 0.05], 1.0);
+        c.disc(k.p, 0.26, [0.95, 0.25, 0.3], 1.0);
+    }
+    for p in &s.players {
+        draw_player(c, p, t);
+    }
     for k in &s.seeds {
         let kind = &KINDS[k.kind];
         let col = mix(item_colour(kind.recipe.output.0), [0.95; 3], 0.25);
         let (r, wig) = match k.stage {
             Stage::Crawl => (0.4, 1.0),
             Stage::Cure(_) => (kind.size * 0.3, 0.2),
+            Stage::Fly(_) => (0.3, 0.0),
         };
         // A little crawler, drawn out along its heading, with its cargo visible.
         let tail = [k.p[0] - k.v[0] * 0.6, k.p[1] - k.v[1] * 0.6];
+        if matches!(k.stage, Stage::Fly(_)) {
+            // A thrown spore leaves a streak behind it.
+            let streak = [k.p[0] - k.v[0] * 3.0, k.p[1] - k.v[1] * 3.0];
+            c.capsule(streak, k.p, 0.08, mix(col, [1.0; 3], 0.5), 0.5);
+        }
         c.capsule(tail, k.p, r * 0.5, mix(col, [0.1; 3], 0.3), 1.0);
         c.polygon(&blob(k.p, r, k.phase, t * 3.0 * wig, 0.0, 3.0), col, 1.0);
     }

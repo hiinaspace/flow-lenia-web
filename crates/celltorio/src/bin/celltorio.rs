@@ -7,12 +7,13 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+use celltorio::brain::{Brain, Chemotaxis, Colony, Planner};
 use celltorio::render::{Canvas, Style, draw};
 use celltorio::scenes::{
     BeltReport, Check, add_city, belt_report, burner_city, checks, pollution_profile,
 };
 use celltorio::soft::Soft;
-use celltorio::sprawl::{Sprawl, big_garden, garden};
+use celltorio::sprawl::{Sprawl, TECHS, big_garden, frontier, garden};
 use celltorio::sprawl_draw::{Backdrop, draw as draw_sprawl};
 use celltorio::{Act, Channel, TPS, World};
 use serde_json::json;
@@ -94,9 +95,125 @@ fn sprawl(args: &[String]) {
             .unwrap();
         }
         Some("check") => sprawl_check(),
+        Some("frontier") => sprawl_frontier(&args[1..]),
         Some("lanes") => sprawl_lanes(args[1].parse().unwrap()),
         Some("video") => sprawl_video(&args[1], &args[2], seed(3)),
         _ => eprintln!("sprawl run | still | video"),
+    }
+}
+
+fn colony(who: &str, seed: u64) -> Colony {
+    let mut s = frontier(seed);
+    let mut brains: Vec<Option<Box<dyn Brain>>> = vec![];
+    if who == "planner" || who == "both" {
+        s.add_player([100.0, 60.0], "planner");
+        brains.push(Some(Box::new(Planner)));
+    }
+    if who == "chemotaxis" || who == "both" {
+        s.add_player([96.0, 64.0], "chemotaxis");
+        brains.push(Some(Box::new(Chemotaxis::new(seed as u32 + 7))));
+    }
+    Colony { s, brains }
+}
+
+fn colony_line(s: &Sprawl, last_taken: u64, every: u64) -> serde_json::Value {
+    let taken: u64 = s.labs.iter().map(|l| l.taken).sum();
+    let rot: u32 = s.tally.rotted.iter().sum();
+    let made: u32 = s.tally.created.iter().sum();
+    json!({"t": s.tick / TPS as u64, "counts": s.counts(), "labs": s.labs.len(), "seeds": s.seeds.len(), "killers": s.killers.len(),
+        "motes": s.motes.len(), "packs_per_s": (taken - last_taken) as f64 / every as f64, "taken": taken,
+        "rot": rot as f64 / made.max(1) as f64, "killed": s.tally.deaths_killed.iter().sum::<u32>(), "casts": s.casts.iter().sum::<u32>(),
+        "tech": s.research.log.iter().map(|(t, i)| format!("{}@{}", TECHS[*i].name, t / TPS as u64)).collect::<Vec<_>>()})
+}
+
+/// sprawl frontier run <seconds> <planner|chemotaxis|both> <first seed> <how many>
+/// sprawl frontier video <out.mp4> <seconds> <who> <seed>
+fn sprawl_frontier(args: &[String]) {
+    match args[0].as_str() {
+        "run" => {
+            let seconds: u64 = args[1].parse().unwrap();
+            let who = args[2].as_str();
+            let first: u64 = args[3].parse().unwrap();
+            let n: u64 = args[4].parse().unwrap();
+            std::thread::scope(|scope| {
+                for seed in first..first + n {
+                    scope.spawn(move || {
+                        let mut c = colony(who, seed);
+                        let every = 60;
+                        let mut last = 0;
+                        let t0 = Instant::now();
+                        for t in 1..=seconds * TPS as u64 {
+                            c.step();
+                            if t % (every * 5 * TPS as u64) == 0 || t == seconds * TPS as u64 {
+                                c.s.balance().unwrap();
+                                let mut line = colony_line(&c.s, last, every * 5);
+                                line["seed"] = json!(seed);
+                                line["ms"] = json!(t0.elapsed().as_secs_f64() * 1000.0 / t as f64);
+                                println!("{line}");
+                                last = c.s.labs.iter().map(|l| l.taken).sum();
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        "video" => {
+            let (out, seconds, who, seed) = (
+                &args[1],
+                args[2].parse::<u64>().unwrap(),
+                &args[3],
+                args[4].parse().unwrap(),
+            );
+            let mut k = colony(who, seed);
+            let mut c = Canvas::new(k.s.size, 8.0);
+            let bg = Backdrop::new(&c);
+            let mut ff = Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-s",
+                ])
+                .arg(format!("{}x{}", c.w, c.h))
+                .args([
+                    "-r", "30", "-i", "-", "-c:v", "libx264", "-crf", "23", "-preset", "medium",
+                    "-pix_fmt", "yuv420p",
+                ])
+                .arg(out)
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("ffmpeg");
+            let pipe = ff.stdin.as_mut().unwrap();
+            for t in 0..seconds * TPS as u64 {
+                k.step();
+                if t % 40 == 0 {
+                    draw_sprawl(&mut c, &bg, &k.s);
+                    let s = &k.s;
+                    let taken: u64 = s.labs.iter().map(|l| l.taken).sum();
+                    let doing = TECHS[s.research.at].name.to_uppercase();
+                    let line = format!(
+                        "T={}S  PACKS={taken}  LABS={}  CELLS={}  RESEARCH={} {}/{}  KILLED={}",
+                        t / TPS as u64,
+                        s.labs.len(),
+                        s.orgs.len(),
+                        doing,
+                        s.research.packs,
+                        s.research.cost(),
+                        s.tally.deaths_killed.iter().sum::<u32>()
+                    );
+                    c.text(7, 7, 2, &line, [0.0; 3]);
+                    c.text(6, 6, 2, &line, [0.95; 3]);
+                    pipe.write_all(&c.rgb8()).unwrap();
+                }
+            }
+            drop(ff.stdin.take());
+            ff.wait().unwrap();
+        }
+        _ => eprintln!("sprawl frontier run | video"),
     }
 }
 

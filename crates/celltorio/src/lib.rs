@@ -6,6 +6,7 @@
 //! come from Factorio 2.1 base data. Bodies and colour live in `soft` and
 //! `render`, which read the world and can't change it.
 
+pub mod brain;
 pub mod render;
 pub mod scenes;
 pub mod soft;
