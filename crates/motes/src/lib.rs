@@ -60,6 +60,15 @@ impl Genome {
     pub fn n_particles(&self) -> usize {
         self.n_mem() + self.n_int()
     }
+    /// A genome from values in each gene's own units.
+    pub fn from_values(values: &[f32; GENES]) -> Self {
+        let g = values
+            .iter()
+            .zip(GENE_RANGES.iter())
+            .map(|(&v, &(_, lo, hi))| ((v - lo) / (hi - lo)).clamp(0.0, 1.0))
+            .collect();
+        Self { g }
+    }
     pub fn random(rng: &mut Rng) -> Self {
         let mut g = vec![0f32; GENES];
         for x in &mut g {
@@ -114,6 +123,27 @@ pub struct Physics {
     /// time unit); 0 keeps them fixed.
     #[serde(default)]
     pub patch_drift: f32,
+    /// Running cost per time, per membrane particle per unit of the uptake
+    /// gene, and per particle per unit of the bite gene. 0 leaves them free.
+    #[serde(default)]
+    pub uptake_cost: f32,
+    #[serde(default)]
+    pub bite_cost: f32,
+    /// Bites disabled outright (contact still collides).
+    #[serde(default)]
+    pub no_bite: bool,
+    /// A cell can only bite one whose radius is at most 1/gape of its own;
+    /// 0 lets anything bite anything.
+    #[serde(default)]
+    pub bite_gape: f32,
+    /// Receptors interpolate the field instead of reading the nearest tile.
+    /// Off for worlds saved before it existed.
+    #[serde(default)]
+    pub bilinear_sense: bool,
+    /// A cell bitten past its whole store dies. Otherwise the drain is capped
+    /// at the store, so a cell that can still graze survives any biting.
+    #[serde(default)]
+    pub bite_kills: bool,
 }
 
 impl Default for Physics {
@@ -139,6 +169,12 @@ impl Default for Physics {
             max_cells: 1500,
             drive_gene: false,
             patch_drift: 0.0,
+            uptake_cost: 0.0,
+            bite_cost: 0.0,
+            no_bite: false,
+            bite_gape: 0.0,
+            bilinear_sense: true,
+            bite_kills: false,
         }
     }
 }
@@ -229,6 +265,13 @@ pub struct Ledger {
     pub heat: f64,
     pub births: u64,
     pub deaths: u64,
+    /// Gross energy taken from the field and from other cells by biting.
+    #[serde(default)]
+    pub grazed: f64,
+    #[serde(default)]
+    pub bitten: f64,
+    #[serde(default)]
+    pub kills: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -278,6 +321,27 @@ fn wrap(d: f32, size: f32) -> f32 {
     d - size * (d / size).round()
 }
 
+/// Tile size at which `Physics::food_diffusion` is quoted (400 / 64).
+const REF_TILE: f32 = 6.25;
+
+/// The field as a receptor at `q` reads it: the nearest tile, or interpolated
+/// between tile centres.
+fn sense(food: &[f32], grid: usize, size: f32, q: [f32; 2], bilinear: bool) -> f32 {
+    let u = q[0].rem_euclid(size) / size * grid as f32;
+    let v = q[1].rem_euclid(size) / size * grid as f32;
+    if !bilinear {
+        return food[(v as usize % grid) * grid + u as usize % grid];
+    }
+    let (u, v) = (u - 0.5 + grid as f32, v - 0.5 + grid as f32);
+    let (x0, y0) = (u.floor(), v.floor());
+    let (tx, ty) = (u - x0, v - y0);
+    let (x0, y0) = (x0 as usize % grid, y0 as usize % grid);
+    let (x1, y1) = ((x0 + 1) % grid, (y0 + 1) % grid);
+    let row0 = food[y0 * grid + x0] * (1.0 - tx) + food[y0 * grid + x1] * tx;
+    let row1 = food[y1 * grid + x0] * (1.0 - tx) + food[y1 * grid + x1] * tx;
+    row0 * (1.0 - ty) + row1 * ty
+}
+
 impl World {
     /// A world with `n` random cells (genomes drawn by `seed_genome`, or
     /// uniformly) and a food field near capacity.
@@ -322,7 +386,7 @@ impl World {
         w
     }
 
-    fn spawn(
+    pub fn spawn(
         &mut self,
         genome: Genome,
         at: [f32; 2],
@@ -489,6 +553,15 @@ impl World {
         // 3. Bites: each foreign contact drains the touched cell.
         let mut drain = vec![0f64; self.cells.len()];
         let mut gain = vec![0f64; self.cells.len()];
+        let radius: Vec<f32> = self
+            .cells
+            .iter()
+            .map(|c| c.genome.get(1) * c.grow)
+            .collect();
+        let mut killed = vec![false; self.cells.len()];
+        let can_bite = |ci: usize, cj: usize| -> bool {
+            !p.no_bite && (p.bite_gape <= 0.0 || radius[ci] >= p.bite_gape * radius[cj])
+        };
         {
             let mut idx = 0;
             for (ci, c) in self.cells.iter().enumerate() {
@@ -496,6 +569,7 @@ impl World {
                 for _ in 0..c.pos.len() {
                     if let Some(cj) = contacts[idx].1
                         && bite > 0.05
+                        && can_bite(ci, cj as usize)
                     {
                         let amt = (bite * dt * 0.1) as f64;
                         drain[cj as usize] += amt;
@@ -509,6 +583,7 @@ impl World {
             for (i, c) in self.cells.iter().enumerate() {
                 if drain[i] > c.energy.max(0.0) && drain[i] > 0.0 {
                     ratio[i] = c.energy.max(0.0) / drain[i];
+                    killed[i] = p.bite_kills;
                 }
             }
             // Recompute gains with each victim's ratio.
@@ -519,6 +594,7 @@ impl World {
                 for _ in 0..c.pos.len() {
                     if let Some(cj) = contacts[idx].1
                         && bite > 0.05
+                        && can_bite(ci, cj as usize)
                     {
                         gain[ci] += (bite * dt * 0.1) as f64 * ratio[cj as usize];
                     }
@@ -560,11 +636,7 @@ impl World {
                 let jet = g.get(6) * std::f32::consts::TAU;
                 let chemo = g.get(7);
                 let mut force = vec![[0f32; 2]; n];
-                let sample = |q: [f32; 2]| {
-                    let x = ((q[0].rem_euclid(size)) / size * grid as f32) as usize % grid;
-                    let y = ((q[1].rem_euclid(size)) / size * grid as f32) as usize % grid;
-                    food[y * grid + x]
-                };
+                let sample = |q: [f32; 2]| sense(food, grid, size, q, p.bilinear_sense);
                 // Membrane springs, with muscle waves on the rest length.
                 for i in 0..m {
                     let j = (i + 1) % m;
@@ -703,7 +775,10 @@ impl World {
                 let upkeep = p.basal_cost * n as f32 * dt;
                 let jets = p.thrust_cost * jet_work * dt;
                 let muscles = p.muscle_cost * amp * freq * m as f32 * dt;
-                let spent = (upkeep + jets + muscles) as f64;
+                let traits = (p.uptake_cost * g.get(11) * m as f32
+                    + p.bite_cost * g.get(13) * n as f32)
+                    * dt;
+                let spent = (upkeep + jets + muscles + traits) as f64;
                 c.energy -= spent;
                 c.age += dt;
                 if c.grow < 1.0 {
@@ -723,6 +798,8 @@ impl World {
             let eff = self.phys.uptake_eff as f64;
             self.cells[ci].energy += got * eff;
             self.ledger.heat += got * (1.0 - eff);
+            self.ledger.grazed += got;
+            self.ledger.bitten += gain[ci];
             let b = self.phys.bite_eff as f64;
             self.cells[ci].energy += gain[ci] * b - drain[ci];
             self.ledger.heat += gain[ci] * (1.0 - b);
@@ -736,7 +813,9 @@ impl World {
             let a = c.area(self.phys.size);
             let torn =
                 a.is_nan() || a <= 0.15 * c.rest_area() || c.pos.iter().any(|q| !q[0].is_finite());
-            if c.energy < 0.0 || torn {
+            if c.energy < 0.0 || torn || killed[i] {
+                self.ledger.kills += killed[i] as u64;
+                killed.swap_remove(i);
                 let c = self.cells.swap_remove(i);
                 // Body energy, plus anything left in the store, back to the field.
                 let per = (body + c.energy.max(0.0) / c.pos.len() as f64) / area as f64;
@@ -790,7 +869,10 @@ impl World {
         }
         let g = p.grid;
         let mut next = self.food.clone();
-        let dcoef = (p.food_diffusion * dt).min(0.2);
+        // food_diffusion is the rate per step-time at the reference tile size,
+        // so changing the grid or the dish keeps the physical spread.
+        let tile = p.size / g as f32;
+        let dcoef = (p.food_diffusion * (REF_TILE / tile).powi(2) * dt).min(0.2);
         for y in 0..g {
             for x in 0..g {
                 let i = y * g + x;
@@ -847,6 +929,105 @@ mod tests {
     fn energy_is_accounted_with_drifting_patches() {
         let mut phys = Physics::default();
         phys.patch_drift = 1.0;
+        phys.drive_gene = true;
+        let mut w = World::new(phys, 3, 120, None);
+        let e0 = w.total_energy();
+        for _ in 0..2000 {
+            w.step();
+        }
+        let err = (e0 + w.ledger.grown - w.ledger.heat - w.total_energy()).abs() / e0;
+        assert!(err < 1e-4, "rel err {err}");
+    }
+
+    /// A spike spreads the same physical distance whatever the grid.
+    #[test]
+    fn diffusion_is_independent_of_the_grid() {
+        let spread = |grid: usize| {
+            let mut phys = Physics::default();
+            phys.grid = grid;
+            phys.food_cap = 0.0;
+            phys.food_growth = 0.0;
+            phys.food_diffusion = 0.2;
+            let mut w = World::new(phys, 1, 0, None);
+            w.food[grid * grid / 2 + grid / 2] = 1.0;
+            for _ in 0..400 {
+                w.step();
+            }
+            let tile = 400.0 / grid as f32;
+            let total: f32 = w.food.iter().sum();
+            let c = (grid / 2) as f32;
+            let var: f32 = (0..grid * grid)
+                .map(|i| {
+                    let dx = (i % grid) as f32 - c;
+                    w.food[i] * dx * dx
+                })
+                .sum();
+            var / total * tile * tile
+        };
+        let (a, b) = (spread(64), spread(128));
+        assert!((a / b - 1.0).abs() < 0.02, "variance {a} vs {b}");
+    }
+
+    /// The interpolated reading agrees with tile centres and varies between them.
+    #[test]
+    fn bilinear_sensing_interpolates() {
+        let mut food = vec![0f32; 16];
+        food[5] = 1.0;
+        let tile = 100.0;
+        let at = |x: f32, y: f32| sense(&food, 4, 400.0, [x * tile, y * tile], true);
+        assert!((at(1.5, 1.5) - 1.0).abs() < 1e-5);
+        assert!((at(2.0, 1.5) - 0.5).abs() < 1e-5);
+        assert!((at(3.5, 3.5)).abs() < 1e-5);
+    }
+
+    /// Off-switch and gape rule: bites only pass when allowed, and a costed
+    /// world still balances its ledger.
+    #[test]
+    fn bite_rules_and_trait_costs_balance() {
+        let biter = |r: f32| {
+            let mut v = [
+                10.0, r, 0.0, 15.0, 3.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 6.0, 2.0, 0.0, 0.0,
+            ];
+            v[1] = r;
+            Genome::from_values(&v)
+        };
+        let touching = |no_bite: bool, gape: f32, a: f32, b: f32| {
+            let mut phys = Physics::default();
+            phys.food_cap = 0.0;
+            phys.no_bite = no_bite;
+            phys.bite_gape = gape;
+            let mut w = World::new(phys, 1, 0, None);
+            w.spawn(biter(a), [100.0, 100.0], 1.0, 3.0, 0, 0);
+            w.spawn(biter(b), [100.0 + a + b, 100.0], 1.0, 3.0, 0, 0);
+            for _ in 0..200 {
+                w.step();
+            }
+            w.ledger.bitten
+        };
+        assert!(touching(false, 0.0, 6.0, 6.0) > 0.0);
+        assert_eq!(touching(true, 0.0, 6.0, 6.0), 0.0);
+        // Bitten past its store: a lethal bite removes the cell, a capped one can't.
+        let duel = |kills: bool| {
+            let mut phys = Physics::default();
+            phys.food_cap = 0.0;
+            phys.basal_cost = 0.0;
+            phys.bite_kills = kills;
+            let mut w = World::new(phys, 1, 0, None);
+            w.spawn(biter(6.0), [100.0, 100.0], 1.0, 3.0, 0, 0);
+            w.spawn(biter(6.0), [112.0, 100.0], 1.0, 0.001, 0, 0);
+            for _ in 0..200 {
+                w.step();
+            }
+            w.cells.len()
+        };
+        assert_eq!(duel(true), 1);
+        assert_eq!(duel(false), 2);
+        // Equal sizes under a gape rule: neither can swallow the other.
+        assert_eq!(touching(false, 1.2, 6.0, 6.0), 0.0);
+        let mut phys = Physics::default();
+        phys.uptake_cost = 0.002;
+        phys.bite_cost = 0.002;
+        phys.bite_gape = 1.2;
         phys.drive_gene = true;
         let mut w = World::new(phys, 3, 120, None);
         let e0 = w.total_energy();
@@ -1019,11 +1200,7 @@ impl World {
         let m = g.n_mem();
         let size = self.phys.size;
         let grid = self.phys.grid;
-        let sample = |q: [f32; 2]| {
-            let x = ((q[0].rem_euclid(size)) / size * grid as f32) as usize % grid;
-            let y = ((q[1].rem_euclid(size)) / size * grid as f32) as usize % grid;
-            self.food[y * grid + x]
-        };
+        let sample = |q: [f32; 2]| sense(&self.food, grid, size, q, self.phys.bilinear_sense);
         let fs: Vec<f32> = (0..m).map(|i| sample(c.pos[i])).collect();
         let mean = fs.iter().sum::<f32>() / m as f32;
         let spread = fs.iter().cloned().fold(f32::MIN, f32::max)

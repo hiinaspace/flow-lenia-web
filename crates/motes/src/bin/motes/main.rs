@@ -7,8 +7,12 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use motes::{Physics, World, render::render};
+use motes::{
+    Physics, World,
+    render::{Style, render, render_styled},
+};
 
+mod roles;
 mod search;
 
 pub fn arg<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
@@ -26,6 +30,8 @@ fn main() {
         Some("search") => search::search(&args[1..]),
         Some("clip") => clip(&args[1..]),
         Some("evolve") => evolve(&args[1..]),
+        Some("roles") => roles::roles(&args[1..]),
+        Some("still") => still(&args[1..]),
         Some("measure") => {
             // motes measure <world.json>...: metrics over 3000 steps from each saved state.
             for p in &args[1..] {
@@ -42,6 +48,22 @@ fn main() {
             "usage: motes run <out-dir> [--seed S] [--cells N] [--steps S] [--frames F] [--side PX] [--phys file.json]"
         ),
     }
+}
+
+/// motes still <world.json> <out.png> [--style classic|log|genome|role] [--side PX]
+fn still(args: &[String]) {
+    let w: World = serde_json::from_str(&std::fs::read_to_string(&args[0]).unwrap()).unwrap();
+    let side: usize = arg(args, "--side", 640);
+    let style = match arg(args, "--style", "classic".to_string()).as_str() {
+        "log" => Style::LogField,
+        "genome" => Style::Genome,
+        "role" => Style::Role,
+        _ => Style::Classic,
+    };
+    image::RgbaImage::from_raw(side as u32, side as u32, render_styled(&w, side, style))
+        .unwrap()
+        .save(&args[1])
+        .unwrap();
 }
 
 fn run(args: &[String]) {
@@ -266,6 +288,7 @@ fn evolve(args: &[String]) {
                 "births": w.ledger.births - b0, "deaths": w.ledger.deaths - d0,
                 "generation": mean_gen, "hue_bins": hues.len(),
                 "food": w.food.iter().sum::<f32>() / w.food.len() as f32,
+                "grazed": w.ledger.grazed, "bitten": w.ledger.bitten,
                 "genes": genes,
             });
             b0 = w.ledger.births;
