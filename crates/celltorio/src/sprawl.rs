@@ -24,8 +24,6 @@ const BELT: f32 = 1.875;
 const MOUTH: u32 = 72;
 /// A thrown spore, tiles per second.
 const FLY: f32 = 14.0;
-/// Items per cell that count as a full lane.
-const LANE: f32 = 0.25;
 /// Traffic kept per half second, about a ten second memory, and what a steady
 /// occupant has to add per tick for the field to read as items per cell.
 const TRAFFIC_KEEP: f32 = 0.95;
@@ -155,6 +153,16 @@ pub struct Params {
     pub gap_other: f32,
     /// Items rotting per 30 s that make a lab act.
     pub waste_per_30s: u32,
+    /// Items per cell that count as a full lane.
+    pub lane: f32,
+    /// Of what a queue feeds a machine, one in this many is saved towards a bud.
+    pub save_every: u32,
+    /// A drill keeps one output in this many towards a bud.
+    pub drill_keep: u32,
+    /// Chance per tick that a tip forks.
+    pub tip_fork: f32,
+    /// Travel time in seconds at which a site scores a half.
+    pub site_t: f32,
 }
 
 impl Default for Params {
@@ -189,6 +197,11 @@ impl Default for Params {
             gap_own: 0.3,
             gap_other: 0.42,
             waste_per_30s: 15,
+            lane: 0.25,
+            save_every: 3,
+            drill_keep: 4,
+            tip_fork: 0.0035,
+            site_t: 25.0,
         }
     }
 }
@@ -716,8 +729,8 @@ impl Sprawl {
             // sorts into lanes instead of one mixed river.
             let own = traffic[i][own_item];
             let other = traffic[i].iter().sum::<f32>() - own;
-            let s = s * (1.0 + params.stick * (own / LANE).min(1.0))
-                / (1.0 + params.crowd * (other / LANE).min(2.0));
+            let s = s * (1.0 + params.stick * (own / params.lane).min(1.0))
+                / (1.0 + params.crowd * (other / params.lane).min(2.0));
             CELL / s
         };
         for sweep in 0..4 {
@@ -1003,7 +1016,10 @@ impl Sprawl {
                     o.mouths[slot] = MOUTH / need;
                     o.taken += 1;
                     let it = *item as usize;
-                    if queue && o.larder_wants(*item) && o.taken.is_multiple_of(3) {
+                    if queue
+                        && o.larder_wants(*item)
+                        && o.taken.is_multiple_of(self.params.save_every.max(1))
+                    {
                         o.larder[it] += 1;
                     } else if o.input[it] < o.input_limit(*item) {
                         o.input[it] += 1;
@@ -1042,7 +1058,7 @@ impl Sprawl {
                     // A drill has no inputs to hoard, so it keeps every fourth ore
                     // while it's running clear.
                     if k.class == Class::Drill
-                        && o.batches.is_multiple_of(4)
+                        && o.batches.is_multiple_of(self.params.drill_keep.max(1))
                         && o.clog == 0
                         && o.larder_wants(item)
                     {
@@ -1299,7 +1315,7 @@ impl Sprawl {
         for (it, _) in k.recipe.inputs {
             let map = &self.supply[*it as usize];
             let t = if map.live { map.t[c] } else { f32::INFINITY };
-            worst = worst.min(1.0 / (1.0 + t / 25.0));
+            worst = worst.min(1.0 / (1.0 + t / self.params.site_t));
         }
         worst
     }
@@ -1561,7 +1577,7 @@ impl Sprawl {
                 continue;
             }
             // Fork now and then, while there's budget.
-            if c < 0.0035 && self.tips.len() < self.params.tips_max {
+            if c < self.params.tip_fork && self.tips.len() < self.params.tips_max {
                 let side = if b < 0.5 { 0.6 } else { -0.6 };
                 let (s, co) = (side as f32).sin_cos();
                 let bh = [nh[0] * co - nh[1] * s, nh[0] * s + nh[1] * co];

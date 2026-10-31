@@ -96,6 +96,22 @@ fn sprawl(args: &[String]) {
         }
         Some("check") => sprawl_check(),
         Some("frontier") => sprawl_frontier(&args[1..]),
+        // sprawl tune <dir> <generations> <candidates> <seeds each> <threads>
+        Some("tune") => celltorio::tune::search(
+            &args[1],
+            args[2].parse().unwrap(),
+            args[3].parse().unwrap(),
+            args[4].parse().unwrap(),
+            args[5].parse().unwrap(),
+        ),
+        // sprawl compare <settings.json> <out.jsonl> <first seed> <seeds> <threads>
+        Some("compare") => celltorio::tune::compare(
+            &args[1],
+            &args[2],
+            args[3].parse().unwrap(),
+            args[4].parse().unwrap(),
+            args[5].parse().unwrap(),
+        ),
         Some("lanes") => sprawl_lanes(args[1].parse().unwrap()),
         Some("video") => sprawl_video(&args[1], &args[2], seed(3)),
         _ => eprintln!("sprawl run | still | video"),
@@ -104,6 +120,10 @@ fn sprawl(args: &[String]) {
 
 fn colony(who: &str, seed: u64) -> Colony {
     let mut s = frontier(seed);
+    if let Ok(file) = std::env::var("SPRAWL_PARAMS") {
+        let text = std::fs::read_to_string(file).unwrap();
+        s.params = celltorio::tune::from_json(&serde_json::from_str(&text).unwrap());
+    }
     if std::env::var_os("SPRAWL_NO_KILLERS").is_some() {
         s.params.waste_per_30s = u32::MAX;
     }
