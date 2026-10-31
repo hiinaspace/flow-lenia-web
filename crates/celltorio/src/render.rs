@@ -49,13 +49,13 @@ pub fn hue(l: f32, chroma: f32, degrees: f32) -> C3 {
 
 pub fn item_colour(item: Item) -> C3 {
     match item {
-        Item::IronOre => hue(0.62, 0.05, 250.0),
-        Item::CopperOre => hue(0.62, 0.11, 45.0),
-        Item::Coal => hue(0.36, 0.035, 285.0),
-        Item::IronPlate => hue(0.86, 0.035, 240.0),
-        Item::CopperPlate => hue(0.76, 0.14, 50.0),
-        Item::Gear => hue(0.82, 0.14, 95.0),
-        Item::Red => hue(0.62, 0.21, 25.0),
+        Item::IronOre => hue(0.6, 0.09, 250.0),
+        Item::CopperOre => hue(0.64, 0.14, 55.0),
+        Item::Coal => hue(0.66, 0.006, 280.0),
+        Item::IronPlate => hue(0.92, 0.04, 220.0),
+        Item::CopperPlate => hue(0.76, 0.16, 25.0),
+        Item::Gear => hue(0.86, 0.17, 105.0),
+        Item::Red => hue(0.58, 0.24, 15.0),
     }
 }
 

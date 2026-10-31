@@ -1,8 +1,8 @@
 //! Draws a `Sprawl`. Reads it and never writes to it.
 
-use crate::Status;
 use crate::render::{Canvas, hue, item_colour, mix, noise};
 use crate::sprawl::{CELL, KINDS, Org, Player, Sprawl, Stage};
+use crate::{Item, Status};
 
 type C3 = [f32; 3];
 
@@ -170,6 +170,70 @@ fn blob(pos: [f32; 2], radius: f32, phase: f32, t: f32, kick: f32, lobes: f32) -
         .collect()
 }
 
+/// What an item looks like: ore is a lump, a plate a dimpled cell, a gear a toothed
+/// ring, a pack a capsule with a bright core. Machines wear their product's glyph.
+fn glyph(c: &mut Canvas, p: [f32; 2], d: [f32; 2], item: Item, r: f32, seed: f32) {
+    let col = item_colour(item);
+    let dark = mix(col, [0.02, 0.02, 0.03], 0.65);
+    match item {
+        Item::IronOre | Item::CopperOre | Item::Coal => {
+            let (s, co) = seed.sin_cos();
+            let (a, b) = ([co, s], [-s, co]);
+            c.disc(p, r * 1.15, [0.03, 0.03, 0.04], 0.7);
+            c.disc(
+                [p[0] + a[0] * r * 0.35, p[1] + a[1] * r * 0.35],
+                r * 0.72,
+                col,
+                1.0,
+            );
+            c.disc(
+                [p[0] - a[0] * r * 0.35, p[1] - a[1] * r * 0.35],
+                r * 0.62,
+                col,
+                1.0,
+            );
+            c.disc(
+                [p[0] + b[0] * r * 0.35, p[1] + b[1] * r * 0.35],
+                r * 0.5,
+                col,
+                1.0,
+            );
+            c.disc(
+                [p[0] + b[0] * r * 0.2, p[1] + b[1] * r * 0.2],
+                r * 0.22,
+                dark,
+                0.8,
+            );
+        }
+        Item::IronPlate | Item::CopperPlate => {
+            c.disc(p, r * 1.15, [0.03, 0.03, 0.04], 0.7);
+            c.disc(p, r, col, 1.0);
+            c.disc(p, r * 0.42, dark, 0.75);
+        }
+        Item::Gear => {
+            c.disc(p, r * 1.2, [0.03, 0.03, 0.04], 0.7);
+            for n in 0..5 {
+                let a = seed + n as f32 / 5.0 * std::f32::consts::TAU;
+                c.disc(
+                    [p[0] + a.cos() * r * 0.85, p[1] + a.sin() * r * 0.85],
+                    r * 0.28,
+                    col,
+                    1.0,
+                );
+            }
+            c.disc(p, r * 0.72, col, 1.0);
+            c.disc(p, r * 0.3, dark, 1.0);
+        }
+        Item::Red => {
+            let tail = [p[0] - d[0] * r * 0.8, p[1] - d[1] * r * 0.8];
+            let nose = [p[0] + d[0] * r * 0.8, p[1] + d[1] * r * 0.8];
+            c.capsule(tail, nose, r * 0.95, [0.03, 0.03, 0.04], 0.7);
+            c.capsule(tail, nose, r * 0.75, col, 1.0);
+            c.disc(p, r * 0.36, [1.0, 0.85, 0.75], 1.0);
+        }
+    }
+}
+
 fn draw_org(c: &mut Canvas, s: &Sprawl, o: &Org, t: f32) {
     let k = o.k();
     let base = item_colour(k.recipe.output.0);
@@ -198,7 +262,7 @@ fn draw_org(c: &mut Canvas, s: &Sprawl, o: &Org, t: f32) {
         0.0
     };
     let shell = mix(
-        mix(base, hue(0.36, 0.03, 200.0), 0.5),
+        mix(base, hue(0.36, 0.03, 200.0), 0.3),
         [0.1, 0.11, 0.13],
         dim,
     );
@@ -227,9 +291,17 @@ fn draw_org(c: &mut Canvas, s: &Sprawl, o: &Org, t: f32) {
     c.polygon(&inner, shell, 1.0);
     c.disc(
         o.pos,
-        k.size * (0.1 + 0.15 * o.fraction().min(1.0)),
-        mix(base, [0.1; 3], dim * 0.8),
-        1.0,
+        k.size * 0.3,
+        mix(shell, [0.03, 0.03, 0.05], 0.7),
+        0.9,
+    );
+    glyph(
+        c,
+        o.pos,
+        [o.phase.cos(), o.phase.sin()],
+        k.recipe.output.0,
+        k.size * (0.14 + 0.08 * o.fraction().min(1.0)),
+        o.phase,
     );
     let mut held = vec![];
     for it in crate::ITEMS {
@@ -238,7 +310,7 @@ fn draw_org(c: &mut Canvas, s: &Sprawl, o: &Org, t: f32) {
         }
     }
     for _ in 0..o.fuel {
-        held.push(crate::Item::Coal);
+        held.push(Item::Coal);
     }
     for _ in 0..o.output {
         held.push(k.recipe.output.0);
@@ -308,8 +380,15 @@ pub fn draw(c: &mut Canvas, bg: &Backdrop, s: &Sprawl) {
     veins(c, s);
     let t = s.tick as f32 / 60.0;
     for m in &s.motes {
-        c.disc(m.p, 0.18, [0.03, 0.03, 0.04], 0.75);
-        c.disc(m.p, 0.13, item_colour(m.item), 1.0);
+        let d = s.scent_of_need(m.item, m.p).unwrap_or([1.0, 0.0]);
+        glyph(
+            c,
+            m.p,
+            d,
+            m.item,
+            0.15,
+            (s.tick.saturating_sub(m.age as u64) % 64) as f32 * 1.7,
+        );
     }
     for tip in &s.tips {
         c.disc(tip.p, 0.1, mix(item_colour(tip.item), [1.0; 3], 0.5), 0.9);
@@ -326,7 +405,7 @@ pub fn draw(c: &mut Canvas, bg: &Backdrop, s: &Sprawl) {
         };
         let col = mix(
             base,
-            item_colour(crate::Item::Red),
+            item_colour(Item::Red),
             if l.taken > 0 { flash * 0.8 } else { 0.0 },
         );
         c.polygon(

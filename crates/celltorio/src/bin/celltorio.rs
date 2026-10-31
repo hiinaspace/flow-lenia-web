@@ -160,6 +160,29 @@ fn sprawl_frontier(args: &[String]) {
                 }
             });
         }
+        "still" => {
+            let (out, seconds, who, seed) = (
+                &args[1],
+                args[2].parse::<u64>().unwrap(),
+                &args[3],
+                args[4].parse().unwrap(),
+            );
+            let mut k = colony(who, seed);
+            for _ in 0..seconds * TPS as u64 {
+                k.step();
+            }
+            let mut c = Canvas::new(k.s.size, 14.0);
+            let bg = Backdrop::new(&c);
+            draw_sprawl(&mut c, &bg, &k.s);
+            image::save_buffer(
+                out,
+                &c.rgb8(),
+                c.w as u32,
+                c.h as u32,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        }
         "video" => {
             let (out, seconds, who, seed) = (
                 &args[1],
@@ -168,7 +191,7 @@ fn sprawl_frontier(args: &[String]) {
                 args[4].parse().unwrap(),
             );
             let mut k = colony(who, seed);
-            let mut c = Canvas::new(k.s.size, 8.0);
+            let mut c = Canvas::new(k.s.size, 12.0);
             let bg = Backdrop::new(&c);
             let mut ff = Command::new("ffmpeg")
                 .args([

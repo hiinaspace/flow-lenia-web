@@ -114,7 +114,7 @@ impl App {
         let scale = if matches!(start, Start::Small) {
             12.0
         } else {
-            7.0
+            10.0
         };
         let canvas = Canvas::new(c.s.size, scale);
         let bg = Backdrop::new(&canvas);
