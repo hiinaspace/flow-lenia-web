@@ -111,32 +111,87 @@ Scenes: `grow`, `lab-shut`, `lab-move`, `iron-out`.
 
 Notes on sources are in `research_notes/Organic logistics/` (local, untracked).
 
+Items are solid. An item queues behind its own kind and jostles past others, so one
+queue can't gridlock the rest. Routing maps also read recent traffic: another item's
+stream slows a route and an item's own stream speeds it, so a shared corridor sorts
+into lanes.
+
 ## Results, 200x120 tiles, lab wants 2 packs/s, 40 min
 
 | Seed | Packs/s | Machines | Vein / MST | Items rotted |
 |--:|--:|--:|--:|--:|
-| 1 | 1.24 | 96 | 1.44 | 18% |
-| 2 | 1.31 | 88 | 1.87 | 26% |
-| 3 | 1.38 | 83 | 1.61 | 21% |
-| 4 | 1.48 | 111 | 1.75 | 11% |
-| 5 | 1.52 | 117 | 1.54 | 8% |
-| 6 | 1.57 | 137 | 1.63 | 10% |
+| 1 | 0.95 | 89 | 2.09 | 15% |
+| 2 | 0.40 | 122 | 2.38 | 12% |
+| 3 | 1.09 | 116 | 2.04 | 10% |
+| 4 | 1.26 | 106 | 2.45 | 10% |
+| 5 | 1.49 | 125 | 1.79 | 14% |
+| 6 | 0.48 | 78 | 2.11 | 25% |
 
-Physarum's tuned networks reach 1.05-1.56 x MST (Tero 2010), for scale.
+Before items were solid the same seeds gave 1.24-1.57 packs/s at 1.44-1.87 x MST, so
+solid items cost throughput, reliability and network length. Physarum's tuned networks
+reach 1.05-1.56 x MST (Tero 2010), for scale.
 
-Machine counts overshoot the recipe ratio: coal drills are about 5x what the rate needs, gears 1.5-9x, and
-furnaces 1-2x. Science and iron and copper drills land closer. Nothing kills coal drills, as coal is always wanted
-somewhere, so surplus rots instead of clogging. This is the main known fault.
+Lanes at 25 min, four seeds: the share of traffic belonging to the main item of its
+cell is 0.92-0.96 with streams repelling. With them ignoring each other it is 0.82-0.95
+in the three colonies that survived. The share of traffic with another stream within
+1.5 tiles falls from 0.78-0.88 to 0.45-0.56: streams mostly separate rather than run
+alongside each other. Corridors with parallel lanes do appear, but this is not a main
+bus.
+
+Machine counts overshoot the recipe ratio. Coal drills are 5-20x what the rate needs,
+and gears and furnaces are often several times over. This is the main known fault.
 
 Disturbances at 30 min, two seeds each, read from the check output:
 
-| Scene | Seed | What happens | At the end of the run |
-|---|--:|---|---|
-| `lab-shut` for 5 min | 1 | 40 clog deaths run up the chain | 0.97 packs/s and climbing |
-| `lab-shut` for 5 min | 2 | 34 clog deaths | 1.64 packs/s |
-| `lab-move` | 1 | Output dips to 0.76, about 12 min to recover | 1.25 packs/s |
-| `lab-move` | 2 | Was in a slump at the move; recovers | 1.36 packs/s |
-| `iron-out` | 1 | Falls to 0.26, then drills arrive at the far patch | 1.23 packs/s |
-| `iron-out` | 2 | Doesn't recover in 20 min | 0.04 packs/s |
+| Scene | Seed | Packs/s before | Lowest after | At 48 min |
+|---|--:|--:|--:|--:|
+| `lab-shut` for 5 min | 1 | 1.04 | 0 | 1.28 |
+| `lab-shut` for 5 min | 2 | 1.41 | 0 | 1.67 |
+| `lab-move` | 1 | 1.04 | 0.66 | 1.00 |
+| `lab-move` | 2 | 1.41 | 0.17 | 0.17, not recovered |
+| `iron-out` | 1 | 1.04 | 0.03 | 0.03, not recovered |
+| `iron-out` | 2 | 1.41 | 0.85 | 1.84 |
 
-Speed, one core, no rendering: about 1.3 ms/tick at 25 min with 79 machines and 2445 items, so about 13x realtime.
+## Speed
+
+0.8-1.8 ms per tick with up to about 8,800 items on one core, without rendering.
+
+# Frontier
+
+Open ground with no lab and no machines, and one constructor cell. It mines ore by hand,
+calls items to itself, crafts, and throws spores out of its own inventory. It can build
+labs. Packs in labs buy research.
+
+    nix-shell --run 'cargo run --release -p viewer --bin sprawl-view -- --brain planner'
+    nix-shell --run './target/release/celltorio sprawl frontier run 2400 planner 1 6'
+    nix-shell -p ffmpeg --run './target/release/celltorio sprawl frontier video out.mp4 2400 planner 3'
+
+Brains are `planner`, `chemotaxis`, `both` and, in the viewer, `keys`. They live in
+`brain.rs`, outside the sim, and all they can do is send `Orders`, so an outside AI can
+take the same seat. The planner reads the whole map and works down a build order. The
+chemotaxis brain only knows what's within 40 tiles, ore it can smell, and the gradients
+of the item maps, and it plants wherever it happens to be.
+
+| Tech | Packs | Gives |
+|---|--:|---|
+| automation | 10 | gear and science cells; until then packs are crafted by hand |
+| spore casting | 30 | labs spend 2 packs to throw a spore of whatever is shortest |
+| phagocytes | 50 | labs spend a pack on a killer, sent at the least busy maker of the item rotting fastest |
+| logistics | 40 | items run faster in veins |
+| mining speed | 100 x level | drills 10% faster, repeats |
+
+Automation costs what it does in Factorio; the other costs are chosen. A lab takes a
+pack every 5 s, and a chain short of something casts upstream on its own: an idle lab
+asks for science, starving science asks for gears, and so on.
+
+## Results, 6 seeds unless noted, 40 min
+
+| Run | Automation | Packs/s | Labs | Items rotted | Reached |
+|---|--:|--:|--:|--:|---|
+| planner | 9-15 min | 0.83-1.27 | 15-24 | 10-19% | everything, mining speed 1-2+ |
+| planner, no killers | | 0.94-1.19 | 24 | 10-19% | the same |
+| planner and chemotaxis together | | 1.12-1.54 in 5 seeds, 0.04 in one | 24, 3 in the failure | 10-12%, 46% | everything, 2 techs in the failure |
+| chemotaxis alone, 4 seeds, 30 min | 12-20 min | 0.10-0.32 | 1-3 | 11-15% | spore casting or phagocytes |
+
+Killers make no measurable difference to waste or output, and coal drills still reach
+20-30. They look right but don't yet do the job.

@@ -104,6 +104,9 @@ fn sprawl(args: &[String]) {
 
 fn colony(who: &str, seed: u64) -> Colony {
     let mut s = frontier(seed);
+    if std::env::var_os("SPRAWL_NO_KILLERS").is_some() {
+        s.params.waste_per_30s = u32::MAX;
+    }
     let mut brains: Vec<Option<Box<dyn Brain>>> = vec![];
     if who == "planner" || who == "both" {
         s.add_player([100.0, 60.0], "planner");
