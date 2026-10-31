@@ -263,7 +263,8 @@ pub fn draw(c: &mut Canvas, bg: &Backdrop, s: &Sprawl) {
     veins(c, s);
     let t = s.tick as f32 / 60.0;
     for m in &s.motes {
-        c.disc(m.p, 0.11, item_colour(m.item), 1.0);
+        c.disc(m.p, 0.18, [0.03, 0.03, 0.04], 0.75);
+        c.disc(m.p, 0.13, item_colour(m.item), 1.0);
     }
     for tip in &s.tips {
         c.disc(tip.p, 0.1, mix(item_colour(tip.item), [1.0; 3], 0.5), 0.9);

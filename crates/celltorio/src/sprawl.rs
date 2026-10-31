@@ -9,8 +9,8 @@
 //! ahead of any flow, and idle tube fades.
 
 use crate::{
-    COPPER_PLATE, Class, Field, GAP, GEAR, IRON_PLATE, ITEMS, Item, MINE_COAL, MINE_COPPER,
-    MINE_IRON, N_ITEMS, RED_SCIENCE, Recipe, Status, Stock, TPS,
+    COPPER_PLATE, Class, Field, GEAR, IRON_PLATE, ITEMS, Item, MINE_COAL, MINE_COPPER, MINE_IRON,
+    N_ITEMS, RED_SCIENCE, Recipe, Status, Stock, TPS,
 };
 
 pub const CELL: f32 = 0.5;
@@ -19,6 +19,12 @@ const COAL_J: f64 = 4e6;
 const BELT: f32 = 1.875;
 /// An inserter's swing: one item in or out of a mouth.
 const MOUTH: u32 = 72;
+/// Items per cell that count as a full lane.
+const LANE: f32 = 0.25;
+/// Traffic kept per half second, about a ten second memory, and what a steady
+/// occupant has to add per tick for the field to read as items per cell.
+const TRAFFIC_KEEP: f32 = 0.95;
+const TRAFFIC_KEEP_INV: f32 = 1.0 - TRAFFIC_KEEP;
 
 pub struct Kind {
     pub recipe: &'static Recipe,
@@ -97,6 +103,8 @@ pub static KINDS: [Kind; 7] = [
     },
 ];
 
+pub type Stock32 = [f32; N_ITEMS];
+
 #[derive(Clone)]
 pub struct Params {
     /// Fraction of ground speed relative to a full tube.
@@ -131,6 +139,15 @@ pub struct Params {
     pub cure: u32,
     pub rot: u32,
     pub rot_age: u32,
+    /// How much another item's stream slows a route through it.
+    pub crowd: f32,
+    /// How much an item's own stream speeds a route along it.
+    pub stick: f32,
+    /// How hard an item is pulled to the middle of a vein.
+    pub ridge: f32,
+    /// Closest two items get, of the same kind and of different kinds.
+    pub gap_own: f32,
+    pub gap_other: f32,
 }
 
 impl Default for Params {
@@ -159,6 +176,11 @@ impl Default for Params {
             cure: 4,
             rot: 150,
             rot_age: 900,
+            crowd: 3.0,
+            stick: 0.5,
+            ridge: 0.25,
+            gap_own: 0.3,
+            gap_other: 0.42,
         }
     }
 }
@@ -310,6 +332,13 @@ impl Map {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Lanes {
+    pub purity: f32,
+    pub alongside: f32,
+    pub overlap: f32,
+}
+
 #[derive(Default, Clone)]
 pub struct Tally {
     pub created: Stock,
@@ -330,6 +359,8 @@ pub struct Sprawl {
     pub params: Params,
     pub tube: Vec<f32>,
     pub tint: Vec<[f32; 3]>,
+    /// Recent items per cell, one column per item: the streams, as routing sees them.
+    pub traffic: Vec<Stock32>,
     pub rough: Vec<f32>,
     pub occ: Vec<u32>,
     pub demand: Vec<Map>,
@@ -348,6 +379,7 @@ pub struct Sprawl {
     head: Vec<u32>,
     scratch: Vec<f32>,
     scratch_tint: Vec<[f32; 3]>,
+    scratch_traffic: Vec<Stock32>,
     next: Vec<u32>,
     idle_cells: Vec<Vec<u32>>,
     solve_at: usize,
@@ -386,6 +418,7 @@ impl Sprawl {
             params,
             tube: vec![0.0; n],
             tint: vec![[0.0; 3]; n],
+            traffic: vec![[0.0; N_ITEMS]; n],
             rough,
             occ: vec![0; n],
             demand: (0..N_ITEMS).map(|_| Map::new(n)).collect(),
@@ -403,6 +436,7 @@ impl Sprawl {
             head: vec![u32::MAX; n],
             scratch: vec![0.0; n],
             scratch_tint: vec![[0.0; 3]; n],
+            scratch_traffic: vec![[0.0; N_ITEMS]; n],
             next: vec![],
             idle_cells: vec![vec![]; N_ITEMS],
             solve_at: 0,
@@ -610,7 +644,8 @@ impl Sprawl {
             sources.extend(self.idle_cells[item as usize].iter().copied());
         }
         let params = &self.params;
-        let (tube, rough, occ) = (&self.tube, &self.rough, &self.occ);
+        let (tube, rough, occ, traffic) = (&self.tube, &self.rough, &self.occ, &self.traffic);
+        let own_item = k % N_ITEMS;
         let map = if is_demand {
             &mut self.demand[k % N_ITEMS]
         } else {
@@ -629,6 +664,12 @@ impl Sprawl {
         let t = &mut map.t;
         let slow = |i: usize| -> f32 {
             let s = speed(params, tube[i], rough[i]) * if occ[i] != 0 { 0.08 } else { 1.0 };
+            // Streams repel each other and attract their own, so a shared corridor
+            // sorts into lanes instead of one mixed river.
+            let own = traffic[i][own_item];
+            let other = traffic[i].iter().sum::<f32>() - own;
+            let s = s * (1.0 + params.stick * (own / LANE).min(1.0))
+                / (1.0 + params.crowd * (other / LANE).min(2.0));
             CELL / s
         };
         for sweep in 0..4 {
@@ -713,11 +754,17 @@ impl Sprawl {
             let e = 0.5;
             let gx = self.tube_at([m.p[0] + e, m.p[1]]) - self.tube_at([m.p[0] - e, m.p[1]]);
             let gy = self.tube_at([m.p[0], m.p[1] + e]) - self.tube_at([m.p[0], m.p[1] - e]);
-            let dir = [dir[0] + gx * 0.8, dir[1] + gy * 0.8];
+            let dir = [
+                dir[0] + gx * self.params.ridge,
+                dir[1] + gy * self.params.ridge,
+            ];
             let mut mv = [dir[0] * v * dt, dir[1] * v * dt];
 
-            // Soft discs: neighbours push apart, and traffic keeps to the right.
-            let (mut push, mut crowd) = ([0.0f32; 2], 0);
+            // Items are solid. Someone close ahead holds you up, so streams queue
+            // rather than pass through each other, and other items also push you
+            // sideways, to the right of your own direction.
+            let (mut push, mut foreign, mut held) = ([0.0f32; 2], 0, 1.0f32);
+            let (gap_own, gap_other) = (self.params.gap_own, self.params.gap_other);
             let (cx, cy) = (c % self.w, c / self.w);
             for yy in cy.saturating_sub(1)..=(cy + 1).min(self.h - 1) {
                 for xx in cx.saturating_sub(1)..=(cx + 1).min(self.w - 1) {
@@ -728,30 +775,46 @@ impl Sprawl {
                             let dx = m.p[0] - o.p[0];
                             let dy = m.p[1] - o.p[1];
                             let d = dx.hypot(dy);
-                            if d < GAP {
-                                crowd += 1;
+                            let gap = if o.item == m.item { gap_own } else { gap_other };
+                            if d < gap {
                                 let (nx, ny) = if d > 1e-4 {
                                     (dx / d, dy / d)
                                 } else {
                                     let a = r2 * std::f32::consts::TAU;
                                     (a.cos(), a.sin())
                                 };
-                                let over = (GAP - d) * 0.25;
+                                let over = (gap - d) * 0.35;
                                 push[0] += nx * over;
                                 push[1] += ny * over;
+                                if o.item != m.item {
+                                    foreign += 1;
+                                }
+                                // Ahead of me along my way: queue behind my own kind,
+                                // and only slow for anything else, so one item's queue
+                                // can't gridlock the others.
+                                if nx * dir[0] + ny * dir[1] < -0.6 {
+                                    let room = d / gap;
+                                    held = held.min(if o.item == m.item {
+                                        room * room
+                                    } else {
+                                        0.5 + 0.5 * room
+                                    });
+                                }
                             }
                         }
                         j = self.next[j as usize];
                     }
                 }
             }
-            if crowd > 0 {
-                mv[0] += -dir[1] * 0.25 * v * dt;
-                mv[1] += dir[0] * 0.25 * v * dt;
+            mv[0] *= held;
+            mv[1] *= held;
+            if foreign > 0 {
+                mv[0] += -dir[1] * 0.35 * v * dt;
+                mv[1] += dir[0] * 0.35 * v * dt;
             }
             let want = (mv[0] * mv[0] + mv[1] * mv[1]).sqrt();
-            mv[0] += push[0].clamp(-0.08, 0.08);
-            mv[1] += push[1].clamp(-0.08, 0.08);
+            mv[0] += push[0].clamp(-0.1, 0.1);
+            mv[1] += push[1].clamp(-0.1, 0.1);
             // Machines are solid to what they don't want.
             let mut p = [m.p[0] + mv[0], m.p[1] + mv[1]];
             let oc = self.occ[self.cell(p)];
@@ -760,7 +823,8 @@ impl Sprawl {
             }
             p[0] = p[0].clamp(0.05, self.size[0] - 0.05);
             p[1] = p[1].clamp(0.05, self.size[1] - 0.05);
-            let moved = dist(p, m.p);
+            // Getting somewhere is what counts: jostling sideways in a queue isn't.
+            let moved = flow.map_or(0.0, |f| (p[0] - m.p[0]) * f[0] + (p[1] - m.p[1]) * f[1]);
             let stuck = flow.is_none() || moved < 0.25 * want;
 
             let mote = &mut self.motes[i];
@@ -772,6 +836,8 @@ impl Sprawl {
                 mote.idle.saturating_sub(4)
             };
             let (idle, age, item) = (mote.idle, mote.age, mote.item);
+            let at = self.cell(p);
+            self.traffic[at][item as usize] += TRAFFIC_KEEP_INV / 30.0;
 
             let d = self.params.deposit;
             if !stuck {
@@ -1503,6 +1569,18 @@ impl Sprawl {
                 }
             }
         }
+        // Streams feel each other a little way off, so lanes run side by side.
+        self.scratch_traffic.copy_from_slice(&self.traffic);
+        let old = &self.scratch_traffic;
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let i = y * w + x;
+                for k in 0..N_ITEMS {
+                    let around = old[i - 1][k] + old[i + 1][k] + old[i - w][k] + old[i + w][k];
+                    self.traffic[i][k] = TRAFFIC_KEEP * (old[i][k] * 0.8 + around * 0.05);
+                }
+            }
+        }
     }
 
     fn reap(&mut self) {
@@ -1574,6 +1652,72 @@ impl Sprawl {
             }
         }
         n as f32 * CELL
+    }
+
+    /// How separate the streams are. `purity` is the share of traffic that belongs
+    /// to the main item of its own cell. `alongside` is the share with some other
+    /// item's stream close by, which is what a bus looks like if purity is also high.
+    /// `overlap` is the share of items sitting nearly on top of a different item.
+    pub fn lanes(&mut self) -> Lanes {
+        self.hash();
+        let (w, h) = (self.w, self.h);
+        let (mut total, mut top, mut near) = (0.0f32, 0.0f32, 0.0f32);
+        for y in 3..h - 3 {
+            for x in 3..w - 3 {
+                let i = y * w + x;
+                let t = &self.traffic[i];
+                let sum: f32 = t.iter().sum();
+                if sum < 0.03 {
+                    continue;
+                }
+                let (m, best) = t
+                    .iter()
+                    .enumerate()
+                    .fold((0, 0.0f32), |a, (k, v)| if *v > a.1 { (k, *v) } else { a });
+                total += sum;
+                top += best;
+                let mut other = 0.0f32;
+                for (dx, dy) in [(3isize, 0isize), (-3, 0), (0, 3), (0, -3)] {
+                    let q = &self.traffic[(i as isize + dy * w as isize + dx) as usize];
+                    other = other.max(q.iter().sum::<f32>() - q[m]);
+                }
+                if other > 0.03 {
+                    near += sum;
+                }
+            }
+        }
+        let live = self.motes.iter().filter(|m| !m.dead).count().max(1);
+        let mut on_top = 0;
+        for (i, m) in self.motes.iter().enumerate() {
+            if m.dead {
+                continue;
+            }
+            let c = self.cell(m.p);
+            let (cx, cy) = (c % w, c / w);
+            'scan: for yy in cy.saturating_sub(1)..=(cy + 1).min(h - 1) {
+                for xx in cx.saturating_sub(1)..=(cx + 1).min(w - 1) {
+                    let mut j = self.head[yy * w + xx];
+                    while j != u32::MAX {
+                        let o = self.motes.get(j as usize);
+                        if let Some(o) = o
+                            && j as usize != i
+                            && !o.dead
+                            && o.item != m.item
+                            && dist(o.p, m.p) < 0.15
+                        {
+                            on_top += 1;
+                            break 'scan;
+                        }
+                        j = self.next[j as usize];
+                    }
+                }
+            }
+        }
+        Lanes {
+            purity: top / total.max(1e-6),
+            alongside: near / total.max(1e-6),
+            overlap: on_top as f32 / live as f32,
+        }
     }
 
     /// Minimum spanning tree over rooted machines and labs, tiles.

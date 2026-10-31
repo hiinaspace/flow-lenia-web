@@ -94,9 +94,48 @@ fn sprawl(args: &[String]) {
             .unwrap();
         }
         Some("check") => sprawl_check(),
+        Some("lanes") => sprawl_lanes(args[1].parse().unwrap()),
         Some("video") => sprawl_video(&args[1], &args[2], seed(3)),
         _ => eprintln!("sprawl run | still | video"),
     }
+}
+
+/// The same colonies with streams ignoring each other and repelling each other.
+fn sprawl_lanes(seconds: u64) {
+    let runs: Vec<(u64, bool)> = (1..=4)
+        .flat_map(|seed| [(seed, false), (seed, true)])
+        .collect();
+    std::thread::scope(|scope| {
+        for (seed, sorted) in runs {
+            scope.spawn(move || {
+                let mut s = big_garden(seed);
+                if !sorted {
+                    s.params.crowd = 0.0;
+                    s.params.stick = 0.0;
+                    s.params.ridge = 0.8;
+                }
+                let t0 = Instant::now();
+                let (mut taken_at, last) = (0, seconds * TPS as u64);
+                for t in 1..=last {
+                    s.step();
+                    if t == last - 300 * TPS as u64 {
+                        taken_at = s.labs[0].taken;
+                    }
+                }
+                s.balance().unwrap();
+                let l = s.lanes();
+                let rot: u64 = s.tally.rotted.iter().map(|v| *v as u64).sum();
+                let made: u64 = s.tally.created.iter().map(|v| *v as u64).sum();
+                println!(
+                    "{}",
+                    json!({"seed": seed, "sorted": sorted, "purity": l.purity, "alongside": l.alongside,
+                        "overlap": l.overlap, "packs_per_s": (s.labs[0].taken - taken_at) as f64 / 300.0,
+                        "machines": s.orgs.len(), "motes": s.motes.len(), "rot": rot as f64 / made as f64,
+                        "ms_per_tick": t0.elapsed().as_secs_f64() * 1000.0 / last as f64})
+                );
+            });
+        }
+    });
 }
 
 /// What happens to a grown colony, when, and how long to keep filming.
