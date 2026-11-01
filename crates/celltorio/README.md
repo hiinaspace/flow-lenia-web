@@ -195,3 +195,57 @@ asks for science, starving science asks for gears, and so on.
 
 Killers make no measurable difference to waste or output, and coal drills still reach
 20-30. They look right but don't yet do the job.
+
+## Tuning
+
+`sprawl tune` searches 29 settings with the cross-entropy method, playing each candidate
+through 45 minutes under the planner. The score is authored, not measured from the game:
+2 packs/s, machine counts in the recipe's ratios, automation by 8 min, four techs by
+25 min, 45 s from an item being made to being used, little rot, and output that survives
+losing the starter iron at 40 min. It is judged halfway from the mean to the worst seed.
+
+Six generations of 16 candidates on 2 seeds each. Two seeds is mostly noise: the same
+settings scored 0.25 and 1.27 packs/s in one generation. The search's own winner lost to
+the starting settings on its held-out seeds because one seed fell to 0.13 packs/s. The
+centre of the final distribution was steadier, so `Params::tuned()` uses that, picked on
+12 further seeds and then tested on 12 unseen seeds to 60 min. `frontier()` uses it;
+gardens keep `Params::default()`.
+
+| 12 unseen seeds | Start | Tuned |
+|---|--:|--:|
+| Packs/s, 30-40 min, median (worst-best) | 0.80 (0.38-1.29) | 1.27 (1.03-1.43) |
+| Packs/s, 42-60 min, starter iron gone | 1.14 (0.84-1.59) | 1.48 (1.18-1.85) |
+| Automation, median | 640 s | 551 s |
+| Four techs, median | 1542 s | 1340 s |
+| Items rotted | 16% | 10% |
+| Seconds an item is on the ground | 162 | 126 |
+| Machine counts against ratios, mean log error | 1.35 | 1.41 |
+| Vein length against spanning tree | 1.49 | 1.98 |
+
+Tuned beats start on packs in all 12. The values rounded for `tuned()` made 1.03-1.74
+packs/s at 40-45 min on 12 more seeds. A further 6 seeds that had collapsed one candidate
+gave 1.04-1.77.
+
+What it didn't fix is more useful than what it did:
+
+- **Sloshing is not a throughput setting.** Items still wait about 2 min against a 45 s
+  target, and no setting got near it.
+- **Machine ratios don't respond to these settings at all.** At 1.27 packs/s tuned
+  colonies run about 2x the labs' science cells, 3-4x the drills, 5x the furnaces and 13x
+  the gears the recipes need. That points at the planner's `shortage()`, which reads a
+  machine waiting on delivery as a shortage of machines, rather than at the veins.
+- **No main bus, though `crowd` gets partway.** It is how much streams repel each other.
+
+| `crowd`, otherwise tuned | Packs/s | Streams alongside another | Cell's items all one kind | On the ground |
+|---|--:|--:|--:|--:|
+| 0 | 1.00 | 90% | 80% | 142 s |
+| 2.6 | 1.27 | 56% | 93% | 126 s |
+| 8 | 1.23 | 39% | 96% | 148 s |
+
+Without repulsion, streams do bundle, but they mix rather than run as lanes, and it costs
+a fifth of the output.
+
+The search also nearly switched off `stick` and `ridge`, the traffic memory added to make
+lanes. Faster budding (`bud_every`, rank correlation with packs -0.52), keeping more
+`kin_max` and `drill_keep`, and longer `rot` went with better colonies, but these
+correlations share 90 noisy candidates and the search's own drift, so treat them as hints.

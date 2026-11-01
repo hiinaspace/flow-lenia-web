@@ -165,6 +165,46 @@ pub struct Params {
     pub site_t: f32,
 }
 
+impl Params {
+    /// What the search in `tune` settled on for frontier colonies, rounded. Faster
+    /// budding, earlier drills and fewer waiting items, with the traffic memory that
+    /// was meant to make lanes nearly off. The README has how far to trust each one.
+    pub fn tuned() -> Self {
+        Self {
+            ground: 0.19,
+            half: 0.14,
+            deposit: 0.0016,
+            decay: 0.0087,
+            decay_flat: 0.0009,
+            tube_max: 1.8,
+            blur: 0.0115,
+            tips_max: 102,
+            tip_lay: 0.015,
+            tip_fork: 0.0052,
+            clog_die: 76,
+            starve_die: 169,
+            grace: 262,
+            bud_every: 42,
+            kin_radius: 11.3,
+            glut: 2,
+            kin_max: 9,
+            seed_fuel: 144.0,
+            rot: 256,
+            crowd: 2.6,
+            stick: 0.12,
+            ridge: 0.08,
+            gap_own: 0.36,
+            gap_other: 0.38,
+            lane: 0.22,
+            save_every: 3,
+            drill_keep: 5,
+            site_t: 40.0,
+            waste_per_30s: 14,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for Params {
     fn default() -> Self {
         Self {
@@ -1943,7 +1983,7 @@ pub fn frontier(seed: u64) -> Sprawl {
     s.patch([178.0, 20.0], 14.0, Item::CopperOre, 200_000);
     s.patch([24.0, 100.0], 13.0, Item::Coal, 200_000);
     s.patch([176.0, 100.0], 13.0, Item::IronOre, 200_000);
-    s.params.seed_fuel = 180.0;
+    s.params = Params::tuned();
     s.relay = 0;
     s.research = Research::fresh();
     s

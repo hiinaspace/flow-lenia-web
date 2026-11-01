@@ -104,13 +104,14 @@ fn sprawl(args: &[String]) {
             args[4].parse().unwrap(),
             args[5].parse().unwrap(),
         ),
-        // sprawl compare <settings.json> <out.jsonl> <first seed> <seeds> <threads>
+        // sprawl compare <settings.json> <out.jsonl> <first seed> <seeds> <threads> <seconds>
         Some("compare") => celltorio::tune::compare(
             &args[1],
             &args[2],
             args[3].parse().unwrap(),
             args[4].parse().unwrap(),
             args[5].parse().unwrap(),
+            args[6].parse().unwrap(),
         ),
         Some("lanes") => sprawl_lanes(args[1].parse().unwrap()),
         Some("video") => sprawl_video(&args[1], &args[2], seed(3)),

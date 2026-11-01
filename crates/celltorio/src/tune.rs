@@ -191,6 +191,11 @@ impl Terms {
 
 /// One colony, driven by the planner, the whole way through.
 pub fn play(params: &Params, seed: u64) -> Terms {
+    play_for(params, seed, HORIZON)
+}
+
+/// The same, watched for longer after the starter iron is gone.
+pub fn play_for(params: &Params, seed: u64, horizon: u64) -> Terms {
     let t0 = std::time::Instant::now();
     let mut s = frontier(seed);
     s.params = params.clone();
@@ -211,7 +216,7 @@ pub fn play(params: &Params, seed: u64) -> Terms {
         ..Default::default()
     };
     let made = |c: &Colony| -> u64 { c.s.tally.created.iter().map(|v| *v as u64).sum() };
-    for tick in 1..=HORIZON * tps {
+    for tick in 1..=horizon * tps {
         c.step();
         if !tick.is_multiple_of(tps) {
             continue;
@@ -254,7 +259,7 @@ pub fn play(params: &Params, seed: u64) -> Terms {
     }
     let span = (IRON_OUT - STEADY_FROM) as f64;
     t.packs = at_out.saturating_sub(at_steady) as f64 / span;
-    t.after = taken(&c).saturating_sub(at_settled) as f64 / (HORIZON - IRON_OUT - 120) as f64;
+    t.after = taken(&c).saturating_sub(at_settled) as f64 / (horizon - IRON_OUT - 120) as f64;
     for (a, b) in t.counts.iter_mut().zip(counts) {
         *a = b / f64::max(samples, 1.0);
     }
@@ -299,6 +304,15 @@ impl Rng {
 
 /// Every (candidate, seed), on a fixed number of threads, in whatever order they finish.
 fn play_all(cands: &[Params], seeds: &[u64], threads: usize) -> Vec<Vec<Option<Terms>>> {
+    play_all_for(cands, seeds, threads, HORIZON)
+}
+
+fn play_all_for(
+    cands: &[Params],
+    seeds: &[u64],
+    threads: usize,
+    horizon: u64,
+) -> Vec<Vec<Option<Terms>>> {
     let jobs: Vec<(usize, u64)> = (0..cands.len())
         .flat_map(|c| seeds.iter().map(move |s| (c, *s)))
         .collect();
@@ -313,7 +327,8 @@ fn play_all(cands: &[Params], seeds: &[u64], threads: usize) -> Vec<Vec<Option<T
                         break;
                     };
                     // A setting extreme enough to panic is a bad setting; keep searching.
-                    let t = catch_unwind(AssertUnwindSafe(|| play(&cands[c], seed))).ok();
+                    let t =
+                        catch_unwind(AssertUnwindSafe(|| play_for(&cands[c], seed, horizon))).ok();
                     let at = seeds.iter().position(|s| *s == seed).unwrap();
                     out.lock().unwrap()[c][at] = t;
                 }
@@ -370,12 +385,12 @@ pub fn from_json(v: &serde_json::Value) -> Params {
 }
 
 /// Play named settings from a `{"name": {"knob": value}}` file on the same fresh seeds.
-pub fn compare(file: &str, out: &str, first: u64, n: u64, threads: usize) {
+pub fn compare(file: &str, out: &str, first: u64, n: u64, threads: usize, horizon: u64) {
     let all: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
     let cands: Vec<Params> = all.values().map(from_json).collect();
     let seeds: Vec<u64> = (first..first + n).collect();
-    let results = play_all(&cands, &seeds, threads);
+    let results = play_all_for(&cands, &seeds, threads, horizon);
     let mut log = std::fs::File::create(out).unwrap();
     for (name, r) in all.keys().zip(&results) {
         let line = json!({"name": name, "cost": judge(r), "seeds": seeds, "runs": report(r)});
