@@ -133,6 +133,10 @@ fn colony(who: &str, seed: u64) -> Colony {
     if std::env::var_os("SPRAWL_NO_KILLERS").is_some() {
         s.params.waste_per_30s = u32::MAX;
     }
+    if let Ok(name) = std::env::var("SPRAWL_BITERS") {
+        let setting = celltorio::sprawl::biters::Setting::named(&name).expect("biter setting");
+        s.add_nests(setting, seed);
+    }
     let mut brains: Vec<Option<Box<dyn Brain>>> = vec![];
     if who == "planner" || who == "both" {
         s.add_player([100.0, 60.0], "planner");
@@ -153,6 +157,80 @@ fn colony_line(s: &Sprawl, last_taken: u64, every: u64) -> serde_json::Value {
         "motes": s.motes.len(), "packs_per_s": (taken - last_taken) as f64 / every as f64, "taken": taken,
         "rot": rot as f64 / made.max(1) as f64, "killed": s.tally.deaths_killed.iter().sum::<u32>(), "casts": s.casts.iter().sum::<u32>(),
         "tech": s.research.log.iter().map(|(t, i)| format!("{}@{}", TECHS[*i].name, t / TPS as u64)).collect::<Vec<_>>()})
+}
+
+/// One colony, a line every 30 s and every machine biters killed at the end. With no
+/// nests it still reports the pollution where the nests would stand.
+fn biter_run(seconds: u64, name: &str, seed: u64) {
+    use celltorio::sprawl::biters::{SITES, Setting, correlation};
+    let mut c = colony("planner", seed);
+    if let Some(setting) = Setting::named(name) {
+        c.s.add_nests(setting, seed);
+    }
+    let mut last_trail: Vec<f32> = vec![];
+    for t in 1..=seconds * TPS as u64 {
+        c.step();
+        if t % (30 * TPS as u64) != 0 {
+            continue;
+        }
+        let s = &c.s;
+        s.balance().unwrap();
+        // Stills to look at without rendering a whole video.
+        if let Ok(dir) = std::env::var("SPRAWL_STILLS")
+            && t % (150 * TPS as u64) == 0
+        {
+            let mut canvas = Canvas::new(s.size, 8.0);
+            let bg = Backdrop::new(&canvas);
+            draw_sprawl(&mut canvas, &bg, s);
+            image::save_buffer(
+                format!("{dir}/{name}_s{seed}_t{:04}.png", t / TPS as u64),
+                &canvas.rgb8(),
+                canvas.w as u32,
+                canvas.h as u32,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        }
+        let taken: u64 = s.labs.iter().map(|l| l.taken).sum();
+        let mut line = json!({"seed": seed, "set": name, "t": t / TPS as u64, "taken": taken,
+            "orgs": s.orgs.len(), "labs": s.labs.len(), "counts": s.counts(), "motes": s.motes.len(),
+            "field": s.pollution.total(), "emitted": s.pollution.emitted,
+            "at_sites": SITES.map(|p| s.pollution.sample(p)),
+            "clog": s.tally.deaths_clog.iter().sum::<u32>(),
+            "starve": s.tally.deaths_starve.iter().sum::<u32>(),
+            "tech": s.research.log.len()});
+        if let Some(b) = &s.biters {
+            line["spawned"] = json!(b.spawned);
+            line["alive"] = json!(b.units.len());
+            line["marching"] = json!(b.marching());
+            line["lost"] = json!(b.deaths.len());
+            line["bitten"] = json!(b.bitten);
+            line["spent"] = json!(b.spent);
+            line["gave_up"] = json!(b.gave_up);
+            line["shot"] = json!(b.shot);
+            line["guards_cast"] = json!(b.guards_cast);
+            line["raids"] = json!(b.raids);
+            line["absorbed"] = json!(b.absorbed);
+            line["hurt"] = json!(b.hurt.len());
+            line["fed"] = json!(b.nests.iter().map(|n| n.fed).collect::<Vec<_>>());
+            if t % (300 * TPS as u64) == 0 {
+                line["trail_top"] = json!(b.trail_top());
+                if !last_trail.is_empty() {
+                    line["trail_corr"] = json!(correlation(&last_trail, &b.trail));
+                }
+                last_trail.clone_from(&b.trail);
+            }
+        }
+        println!("{line}");
+    }
+    if let Some(b) = &c.s.biters {
+        let deaths: Vec<_> = b
+            .deaths
+            .iter()
+            .map(|d| json!({"t": d.tick / TPS as u64, "kind": d.kind, "p": d.p, "nest": d.nest, "rank": d.rank}))
+            .collect();
+        println!("{}", json!({"seed": seed, "set": name, "deaths": deaths}));
+    }
 }
 
 /// sprawl frontier run <seconds> <planner|chemotaxis|both> <first seed> <how many>
@@ -247,7 +325,7 @@ fn sprawl_frontier(args: &[String]) {
                     let s = &k.s;
                     let taken: u64 = s.labs.iter().map(|l| l.taken).sum();
                     let doing = TECHS[s.research.at].name.to_uppercase();
-                    let line = format!(
+                    let mut line = format!(
                         "T={}S  PACKS={taken}  LABS={}  CELLS={}  RESEARCH={} {}/{}  KILLED={}",
                         t / TPS as u64,
                         s.labs.len(),
@@ -257,6 +335,9 @@ fn sprawl_frontier(args: &[String]) {
                         s.research.cost(),
                         s.tally.deaths_killed.iter().sum::<u32>()
                     );
+                    if let Some(b) = &s.biters {
+                        line += &format!("  BITERS={}  LOST={}", b.units.len(), b.deaths.len());
+                    }
                     c.text(7, 7, 2, &line, [0.0; 3]);
                     c.text(6, 6, 2, &line, [0.95; 3]);
                     pipe.write_all(&c.rgb8()).unwrap();
@@ -265,7 +346,19 @@ fn sprawl_frontier(args: &[String]) {
             drop(ff.stdin.take());
             ff.wait().unwrap();
         }
-        _ => eprintln!("sprawl frontier run | video"),
+        // sprawl frontier biters <seconds> <off|setting> <first seed> <how many>
+        "biters" => {
+            let seconds: u64 = args[1].parse().unwrap();
+            let name = args[2].as_str();
+            let first: u64 = args[3].parse().unwrap();
+            let n: u64 = args[4].parse().unwrap();
+            std::thread::scope(|scope| {
+                for seed in first..first + n {
+                    scope.spawn(move || biter_run(seconds, name, seed));
+                }
+            });
+        }
+        _ => eprintln!("sprawl frontier run | video | biters"),
     }
 }
 

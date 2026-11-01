@@ -249,3 +249,49 @@ The search also nearly switched off `stick` and `ridge`, the traffic memory adde
 lanes. Faster budding (`bud_every`, rank correlation with packs -0.52), keeping more
 `kin_max` and `drill_keep`, and longer `rot` went with better colonies, but these
 correlations share 90 noisy candidates and the search's own drift, so treat them as hints.
+
+# Nests
+
+A prototype, off unless asked for. Four nests at fixed sites on the frontier map eat
+pollution and send biters at whatever is polluting. `src/sprawl/biters.rs` lists which
+numbers come from the game's data and which don't.
+
+    nix-shell --run './target/release/celltorio sprawl frontier biters 2400 fringe 1 4'
+    SPRAWL_BITERS=fringe nix-shell -p ffmpeg --run './target/release/celltorio sprawl frontier video out.mp4 2400 planner 1'
+
+Settings are `weather`, `fringe`, `kill`, `fringe-notrail`, `fringe-guards` and
+`kill-guards`. They differ in how many bites a biter lands before it's spent: 1, 4 or 40.
+
+| 40 min, seeds 1-4 | Packs/s, 30-40 min | Packs in all | Machines lost | Spawned per min |
+|---|--:|--:|--:|--:|
+| no nests | 1.24, 1.48, 0.74, 1.36 | 1217, 1812, 571, 1711 | 0 | |
+| weather | 1.43, 1.27, 0.46, 1.29 | 1404, 1578, 399, 1524 | 23, 23, 26, 21 | 33-35 |
+| fringe | 1.24, 1.48, 0.38, 1.45 | 1295, 1790, 353, 1394 | 138, 143, 57, 105 | 22-34 |
+| kill | 0.15, 0.15, 0.05, 0.07 | 121, 118, 38, 205 | 158, 179, 107, 216 | 5-12 |
+| fringe, killers hunt biters | 1.32, 1.40, 0.48, 1.08 | 1240, 1493, 412, 1038 | 93, 80, 64, 64 | 22-34 |
+| kill, killers hunt biters | 0.16, 0.15, 0.05, 0.21 | 124, 118, 38, 304 | 149, 177, 107, 173 | 5-21 |
+| fringe, trail ignored | 0.79, 1.52, 1.75, 1.34 | 891, 1725, 1566, 1399 | 116, 132, 136, 123 | 31-34 |
+
+- **The setting does what it says.** Weather and fringe cost nothing that four seeds can
+  resolve. Kill leaves colonies with 13-37 machines at 40 min, and one seed hit zero. They can't
+  die for good, because labs and the constructor can't be bitten.
+- **It is raids, not flicker.** Under fringe, machines fall in bursts with quiet minutes
+  between them, as groups leave after gathering for 1 to 10 min. Variance over mean of
+  losses per minute is 5-9, about 2 under weather, 7-29 under kill.
+- **Damage lands on the edge.** Under fringe the machine that dies is further from the
+  colony's centre than 62-68% of the others on average, and about half are in the outer
+  quarter. Killers move that to 70-85% and 60-81%.
+- **The trail changes nothing measurable.** Biters that ignore it lose the colony as many
+  machines, and trail is no more concentrated. It's a record of the routes, though a
+  legible one. Smell picks the route.
+- **Killers have a job here.** They shoot 180-536 biters for 23-41 packs, but packs are
+  lower in 3 of 4 seeds. Under kill they only help if research reaches them before the
+  first big raid, and only 1 seed in 4 did.
+- **Pollution barely sets the pressure.** A working colony feeds nests all they can spend:
+  they use about 160 of the 460-900 pollution a minute it makes, so the game's spawn
+  cooldown sets the rate. Pollution only limits nests once a colony is nearly dead.
+
+Seed 3 made 353 packs under fringe and 1566 when the trail was ignored, on no change that
+should matter, so differences this size between settings say little. Raids also start at
+10-15 min, when a colony has 30 machines, far sooner than in the game: the map is small,
+so pollution reaches nests quickly.

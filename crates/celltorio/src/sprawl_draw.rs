@@ -155,6 +155,121 @@ fn haze(c: &mut Canvas, s: &Sprawl) {
     }
 }
 
+/// Trails worn in the ground and the nests on them, under the veins.
+fn biter_ground(c: &mut Canvas, s: &Sprawl) {
+    let Some(b) = &s.biters else {
+        return;
+    };
+    let sc = c.scale();
+    let col = hue(0.33, 0.13, 15.0);
+    for y in (0..c.h).step_by(3) {
+        for x in (0..c.w).step_by(3) {
+            let v = b.trail_at([x as f32 / sc, y as f32 / sc]);
+            if v < 0.03 {
+                continue;
+            }
+            let a = 0.85 * v / (v + 0.25);
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    if x + dx < c.w && y + dy < c.h {
+                        c.blend(x + dx, y + dy, col, a);
+                    }
+                }
+            }
+        }
+    }
+    let t = s.tick as f32 / 60.0;
+    for n in &b.nests {
+        // Grows with what it has eaten, and throbs as it fills.
+        let r = 2.2 + 0.09 * (n.fed as f32).sqrt().min(30.0);
+        let full = (n.bank / crate::sprawl::biters::BANK) as f32;
+        let beat = (t * (1.0 + 2.0 * full) + n.phase).sin();
+        for k in 0..9 {
+            let a = k as f32 / 9.0 * std::f32::consts::TAU + n.phase;
+            let reach = r * (1.45 + 0.2 * (a * 3.0 + t * 0.4).sin());
+            let tip = [n.pos[0] + a.cos() * reach, n.pos[1] + a.sin() * reach];
+            c.capsule(n.pos, tip, 0.28, hue(0.24, 0.1, 340.0), 1.0);
+        }
+        c.polygon(
+            &blob(n.pos, r, n.phase, t, 0.03 * beat, 3.0),
+            hue(0.27, 0.13, 345.0),
+            1.0,
+        );
+        c.disc(
+            n.pos,
+            r * 0.45,
+            mix(hue(0.2, 0.08, 345.0), hue(0.68, 0.2, 40.0), full),
+            1.0,
+        );
+    }
+}
+
+/// Biters, what they've hurt and where machines fell, over the machines.
+fn biter_bodies(c: &mut Canvas, s: &Sprawl, t: f32) {
+    let Some(b) = &s.biters else {
+        return;
+    };
+    for o in &s.orgs {
+        if let Some(d) = b.hurt.get(&o.id) {
+            // Wounds show as a red rim eating round the machine.
+            let share = d / crate::sprawl::biters::max_health(o.k().class);
+            let r = o.k().size / 2.0 + 0.45;
+            let steps = (share * 18.0).ceil() as usize;
+            for k in 0..steps {
+                let a0 = k as f32 / 18.0 * std::f32::consts::TAU;
+                let a1 = (k + 1) as f32 / 18.0 * std::f32::consts::TAU;
+                c.capsule(
+                    [o.pos[0] + a0.cos() * r, o.pos[1] + a0.sin() * r],
+                    [o.pos[0] + a1.cos() * r, o.pos[1] + a1.sin() * r],
+                    0.16,
+                    [0.95, 0.12, 0.08],
+                    0.9,
+                );
+            }
+        }
+    }
+    for (when, p) in &b.scars {
+        let age = (s.tick - when) as f32 / (60.0 * 60.0);
+        for k in 0..6 {
+            let a = k as f32 * 1.047 + p[0];
+            let r = 1.0 + 3.0 * age.sqrt();
+            c.capsule(
+                [p[0] + a.cos() * r * 0.5, p[1] + a.sin() * r * 0.5],
+                [p[0] + a.cos() * r, p[1] + a.sin() * r],
+                0.14,
+                [0.8, 0.1, 0.06],
+                0.8 * (1.0 - age),
+            );
+        }
+    }
+    for u in &b.units {
+        let waiting = u.doing == crate::sprawl::biters::Doing::Wait;
+        let len = if waiting { 0.25 } else { 0.8 };
+        let wig = (t * 14.0 + u.phase).sin() * 0.08;
+        let tail = [
+            u.p[0] - u.h[0] * len - u.h[1] * wig,
+            u.p[1] - u.h[1] * len + u.h[0] * wig,
+        ];
+        c.capsule(tail, u.p, 0.3, [0.1, 0.02, 0.02], 1.0);
+        c.capsule(tail, u.p, 0.2, [0.98, 0.38, 0.08], 1.0);
+    }
+    for g in &b.guards {
+        let spin = t * 6.0 + g.phase;
+        for n in 0..6 {
+            let a = n as f32 / 6.0 * std::f32::consts::TAU + spin;
+            c.capsule(
+                g.p,
+                [g.p[0] + a.cos() * 1.1, g.p[1] + a.sin() * 1.1],
+                0.07,
+                [0.95, 0.9, 0.75],
+                0.9,
+            );
+        }
+        c.disc(g.p, 0.42, [0.12, 0.03, 0.05], 1.0);
+        c.disc(g.p, 0.26, [0.95, 0.25, 0.3], 1.0);
+    }
+}
+
 fn blob(pos: [f32; 2], radius: f32, phase: f32, t: f32, kick: f32, lobes: f32) -> Vec<[f32; 2]> {
     (0..28)
         .map(|i| {
@@ -377,6 +492,7 @@ pub fn draw(c: &mut Canvas, bg: &Backdrop, s: &Sprawl) {
     c.px.copy_from_slice(&bg.px);
     patches(c, s);
     haze(c, s);
+    biter_ground(c, s);
     veins(c, s);
     let t = s.tick as f32 / 60.0;
     for m in &s.motes {
@@ -415,6 +531,7 @@ pub fn draw(c: &mut Canvas, bg: &Backdrop, s: &Sprawl) {
         );
         c.disc(l.pos, 0.6, hue(0.72, 0.1, 320.0), 0.9);
     }
+    biter_bodies(c, s, t);
     for k in &s.killers {
         // Spiked and pale, so it can't be mistaken for anything that builds.
         let spin = t * 6.0 + k.phase;
