@@ -342,3 +342,36 @@ most belts may take, and time spent gathering.
   there were 3 and 15 pairs and 0.67 and 0.61 packs/s, against 0.77 and 0.82 without.
   Crossings were never the limit: 8-25 at-grade tiles in a whole colony.
 - **Budding still overbuilds**, and the piles of gears and plates around science remain.
+
+# Slag and holding back
+
+Two more switches, off by default. `slag_every: 4` makes every fourth furnace batch take an
+extra ore and leave slag, after Nullius and SeaBlock (`runs/modnets/report.md`, not in git).
+A furnace holding four stops until the constructor builds a pit, and a filling pit turns
+into firm ground. `mouth`, `cap` and a long `rot` make machines hold output while veins are
+full, with nothing spoiling. `sprawl fixture` checks that a jam reaches the drills, loses
+nothing and clears. Settings are JSON, passed by `SPRAWL_PARAMS` or `sprawl compare`.
+
+| 12 unseen seeds, 60 min | Packs/s mean | Median | Better than tuned | After iron is gone | Stock / rate | Rot |
+|---|--:|--:|--:|--:|--:|--:|
+| Tuned | 1.18 | 1.16 | | 1.40 | 129 s | 11% |
+| Holding, settings sampled for it (`r02`) | 1.21 | 1.14 | 7 | 1.59 | 178 s | 0 |
+| Slag | 1.32 | 1.43 | 6 | 1.66 | 118 s | 9% |
+| Holding and slag | 1.26 | 1.43 | 8 | 1.68 | 169 s | 0 |
+
+- **Holding is viable once it has its own settings.** With tuned settings it lost 0.28 packs/s,
+  2 of 12 seeds better. 24 random settings on 4 seeds, then the top three on 12 fresh seeds, found
+  `r02`. It changes capacity, mouth, clog time, budding and `half` together, so this doesn't
+  isolate rot. Differences this size are within noise: comparable, not proven equal. Stock / rate
+  is what's on the ground over what's made, not a measured delivery time.
+- **Slag has no output cost we can detect, but can go badly.** Seed 405 reaches 40 min with no
+  iron drills at all and 76 cells. On seeds 401-406 slag colonies are smaller in all six and made
+  fewer packs in five. It may be furnaces stopped by slag backing up ore until drills die of
+  clogging, but that's untested.
+- **Overbuilding isn't one bug.** Asking machines to be busy before budding, or makers flat out
+  before adding more, cuts machines and packs together. The colony sits at about 130 machines per
+  pack/s against 36 from the recipes. With budding off, the planner holds near the recipe ratios
+  at 0.2 packs/s and 55-75 machines per pack/s, but it builds only about 11 machines. Why large
+  colonies are less efficient isn't settled.
+
+Nothing here has been tested against what someone actually likes to watch.
