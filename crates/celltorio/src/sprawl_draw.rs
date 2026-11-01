@@ -391,7 +391,8 @@ fn draw_player(c: &mut Canvas, p: &Player, t: f32) {
 fn genes_on(c: &mut Canvas, p: [f32; 2], r: f32, g: Genes, phase: f32, t: f32) {
     if g.rogue > 0 {
         let pulse = 0.6 + 0.4 * (t * 3.0 + phase).sin();
-        c.disc(p, r, [0.16, 0.0, 0.1], 0.85);
+        // Black and white, because science cells are already crimson.
+        c.disc(p, r * 1.1, [0.01, 0.0, 0.02], 1.0);
         for n in 0..9 {
             let a = n as f32 / 9.0 * std::f32::consts::TAU + phase + t * 0.4;
             let tip = r + 0.9 + 0.3 * pulse;
@@ -399,7 +400,7 @@ fn genes_on(c: &mut Canvas, p: [f32; 2], r: f32, g: Genes, phase: f32, t: f32) {
                 p,
                 [p[0] + a.cos() * tip, p[1] + a.sin() * tip],
                 0.13,
-                [0.95, 0.05, 0.45],
+                [0.95, 0.9, 1.0],
                 1.0,
             );
         }
