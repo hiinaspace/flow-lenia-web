@@ -372,14 +372,76 @@ fn draw_player(c: &mut Canvas, p: &Player, t: f32) {
     }
 }
 
+/// Laid trunks read as ribbons in their item's colour, a little unruly so they still
+/// look grown. Tunnel mouths are dark pits with a coloured lip, and there is nothing
+/// to see between a pair.
+fn belts(c: &mut Canvas, s: &Sprawl) {
+    if !s.belts.on {
+        return;
+    }
+    let (tw, th) = (s.w / 2, s.h / 2);
+    let at = |x: usize, y: usize| 2 * y * s.w + 2 * x;
+    let wob = |x: f32, y: f32| {
+        [
+            x + 0.5 + 0.22 * (noise(x * 0.31, y * 0.31) - 0.5),
+            y + 0.5 + 0.22 * (noise(x * 0.31 + 50.0, y * 0.31) - 0.5),
+        ]
+    };
+    for y in 0..th {
+        for x in 0..tw {
+            let i = at(x, y);
+            let mask = s.belts.mask[i];
+            if mask == 0 {
+                continue;
+            }
+            let level = s.belts.trunk[i].min(1.0);
+            let a = wob(x as f32, y as f32);
+            for it in crate::ITEMS {
+                let b = 1u8 << it as usize;
+                if mask & b == 0 {
+                    continue;
+                }
+                let col = item_colour(it);
+                let mut ends = 0;
+                for (dx, dy) in [(1usize, 0usize), (0, 1)] {
+                    if x + dx < tw && y + dy < th && s.belts.mask[at(x + dx, y + dy)] & b != 0 {
+                        let q = wob((x + dx) as f32, (y + dy) as f32);
+                        c.capsule(a, q, 0.3, mix(col, [0.02; 3], 0.6), 0.75 * level);
+                        c.capsule(a, q, 0.11, col, 0.95 * level);
+                        ends += 1;
+                    }
+                }
+                if ends == 0 {
+                    c.disc(a, 0.2, col, 0.8 * level);
+                }
+            }
+        }
+    }
+    for (a, b, it) in &s.belts.pairs {
+        for p in [a, b] {
+            c.disc(*p, 0.62, item_colour(*it), 1.0);
+            c.disc(*p, 0.42, [0.015, 0.015, 0.02], 1.0);
+        }
+    }
+    for sp in &s.belts.spores {
+        let streak = [sp.p[0] - sp.v[0] * 1.5, sp.p[1] - sp.v[1] * 1.5];
+        c.capsule(streak, sp.p, 0.12, [1.0, 0.98, 0.8], 0.7);
+        c.disc(sp.p, 0.38, [1.0, 0.96, 0.75], 1.0);
+    }
+}
+
 pub fn draw(c: &mut Canvas, bg: &Backdrop, s: &Sprawl) {
     debug_assert_eq!(bg.w, c.w);
     c.px.copy_from_slice(&bg.px);
     patches(c, s);
     haze(c, s);
     veins(c, s);
+    belts(c, s);
     let t = s.tick as f32 / 60.0;
     for m in &s.motes {
+        if s.belts.beneath(s.cell_of(m.p), m.item as usize) {
+            continue;
+        }
         let d = s.scent_of_need(m.item, m.p).unwrap_or([1.0, 0.0]);
         glyph(
             c,

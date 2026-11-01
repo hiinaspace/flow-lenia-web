@@ -96,6 +96,7 @@ fn sprawl(args: &[String]) {
         }
         Some("check") => sprawl_check(),
         Some("frontier") => sprawl_frontier(&args[1..]),
+        Some("belts") => sprawl_belts(&args[1..]),
         // sprawl tune <dir> <generations> <candidates> <seeds each> <threads>
         Some("tune") => celltorio::tune::search(
             &args[1],
@@ -134,6 +135,10 @@ fn colony(who: &str, seed: u64) -> Colony {
         s.params.waste_per_30s = u32::MAX;
     }
     let mut brains: Vec<Option<Box<dyn Brain>>> = vec![];
+    if who.starts_with("trunks") || who.starts_with("tunnels") {
+        s.add_player([100.0, 60.0], "planner");
+        brains.push(Some(celltorio::brain_belts::fit(&mut s, who)));
+    }
     if who == "planner" || who == "both" {
         s.add_player([100.0, 60.0], "planner");
         brains.push(Some(Box::new(Planner)));
@@ -267,6 +272,93 @@ fn sprawl_frontier(args: &[String]) {
         }
         _ => eprintln!("sprawl frontier run | video"),
     }
+}
+
+fn save_png(s: &Sprawl, out: &str) {
+    let mut c = Canvas::new(s.size, 14.0);
+    let bg = Backdrop::new(&c);
+    draw_sprawl(&mut c, &bg, s);
+    image::save_buffer(
+        out,
+        &c.rgb8(),
+        c.w as u32,
+        c.h as u32,
+        image::ExtendedColorType::Rgb8,
+    )
+    .unwrap();
+}
+
+/// sprawl belts <seconds> <planner|trunks|trunks-thin|trunks-only|tunnels|tunnels-thin|tunnels-only> <first seed> <how many> <dir>
+/// One line per seed with the same measures whichever way items get around, plus
+/// stills at 20 and 40 min.
+fn sprawl_belts(args: &[String]) {
+    let seconds: u64 = args[0].parse().unwrap();
+    let who = args[1].as_str();
+    let first: u64 = args[2].parse().unwrap();
+    let n: u64 = args[3].parse().unwrap();
+    let dir = args[4].as_str();
+    std::thread::scope(|scope| {
+        for seed in first..first + n {
+            scope.spawn(move || {
+                let mut c = colony(who, seed);
+                let tps = TPS as u64;
+                let taken = |s: &Sprawl| -> u64 { s.labs.iter().map(|l| l.taken).sum() };
+                let made = |s: &Sprawl| -> u64 { s.tally.created.iter().map(|v| *v as u64).sum() };
+                let (from, to) = (seconds * 3 / 4, seconds);
+                let mut mark = (0, 0, 0, 0, 0);
+                let (mut motes, mut samples) = (0.0, 0.0);
+                let mut trace = vec![];
+                for t in 1..=seconds * tps {
+                    c.step();
+                    if !t.is_multiple_of(tps) {
+                        continue;
+                    }
+                    let sec = t / tps;
+                    if sec == from {
+                        mark = (taken(&c.s), made(&c.s), c.s.belts.ate, c.s.belts.ate_age, c.s.belts.plates_spent);
+                    }
+                    if sec > from && sec.is_multiple_of(60) {
+                        motes += c.s.motes.len() as f64;
+                        samples += 1.0;
+                    }
+                    if sec.is_multiple_of(300) {
+                        trace.push(taken(&c.s));
+                    }
+                    if sec == 1200 || sec == 2400 {
+                        save_png(&c.s, &format!("{dir}/{who}_s{seed}_{sec}.png"));
+                    }
+                }
+                c.s.balance().unwrap();
+                let s = &mut c.s;
+                let span = (to - from) as f64;
+                let rate = (made(s) - mark.1) as f64 / span;
+                let lanes = s.lanes();
+                let look = s.look(0.06);
+                let rot: u32 = s.tally.rotted.iter().sum();
+                let plates = s.tally.created[celltorio::Item::IronPlate as usize];
+                let deaths: u32 = s.tally.deaths_clog.iter().chain(&s.tally.deaths_starve).sum();
+                println!(
+                    "{}",
+                    json!({"who": who, "seed": seed,
+                        "packs_per_s": (taken(s) - mark.0) as f64 / span,
+                        "packs_trace_5min": trace,
+                        "residence_s": motes / f64::max(samples, 1.0) / rate.max(1e-6),
+                        "ate_age_s": (s.belts.ate_age - mark.3) as f64 / (s.belts.ate - mark.2).max(1) as f64 / TPS,
+                        "vein": s.vein_length(0.06), "mst": s.mst(), "vein_over_mst": s.vein_length(0.06) / s.mst().max(1.0),
+                        "width": look.width, "width_busy": look.width_busy,
+                        "mixed_blobs": look.mixed_blobs, "mixed_tiles": look.mixed_tiles,
+                        "purity": lanes.purity, "alongside": lanes.alongside, "overlap": lanes.overlap,
+                        "axis": look.axis, "on_trunk": look.on_trunk,
+                        "tiles": s.belts.tiles_laid, "routes": s.belts.routes, "crossings": s.belts.crossings, "tunnels": s.belts.pairs.len(),
+                        "plates_spent": s.belts.plates_spent, "plates_made": plates,
+                        "plates_spent_last": s.belts.plates_spent - mark.4,
+                        "rot": rot as f64 / made(s).max(1) as f64, "motes": s.motes.len(),
+                        "counts": s.counts(), "labs": s.labs.len(), "deaths": deaths, "seeds_lost": s.tally.seeds_lost.iter().sum::<u32>(),
+                        "techs": s.research.log.iter().map(|(t, i)| format!("{}@{}", TECHS[*i].name, t / tps)).collect::<Vec<_>>()})
+                );
+            });
+        }
+    });
 }
 
 /// The same colonies with streams ignoring each other and repelling each other.

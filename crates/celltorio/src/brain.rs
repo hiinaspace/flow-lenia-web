@@ -66,7 +66,7 @@ fn maker_of(s: &Sprawl, p: [f32; 2], item: Item) -> Option<[f32; 2]> {
 
 /// Fill in orders that gather what's still missing: ore by hand, the rest by
 /// standing near who makes it and asking for it.
-fn forage(s: &Sprawl, me: usize, need: &Stock, o: &mut Orders) {
+pub(crate) fn forage(s: &Sprawl, me: usize, need: &Stock, o: &mut Orders) {
     let p = s.players[me].p;
     for it in ITEMS {
         if need[it as usize] > 0 && !is_ore(it) {

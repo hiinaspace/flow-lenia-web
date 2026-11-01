@@ -13,6 +13,7 @@ use crate::{
     N_ITEMS, RED_SCIENCE, Recipe, Status, Stock, TPS,
 };
 
+pub mod belts;
 pub mod colony;
 pub mod fixture;
 pub use colony::{Craft, Killer, Orders, Player, Research, TECHS};
@@ -467,6 +468,7 @@ pub struct Sprawl {
     pub lab_every: u32,
     /// Spores cast by labs, per kind.
     pub casts: [u32; 7],
+    pub belts: belts::Belts,
     rot_seen: Stock,
     next_id: u32,
     head: Vec<u32>,
@@ -533,6 +535,7 @@ impl Sprawl {
             killers: vec![],
             lab_every: 300,
             casts: [0; 7],
+            belts: belts::Belts::default(),
             rot_seen: [0; N_ITEMS],
             next_id: 0,
             head: vec![u32::MAX; n],
@@ -620,6 +623,10 @@ impl Sprawl {
             return;
         }
         let c = self.cell(p);
+        // A laid trunk doesn't thicken with use, and nothing grows over a tunnel.
+        if self.belts.on && (self.belts.mask[c] != 0 || self.belts.under[c] != 0) {
+            return;
+        }
         let max = self.params.tube_max;
         let t = &mut self.tube[c];
         *t = (*t + amount * (1.0 - *t / max)).max(0.0);
@@ -689,8 +696,11 @@ impl Sprawl {
         self.step_seeds();
         self.step_tips();
         self.step_eggs();
+        self.step_belts();
         if self.tick.is_multiple_of(30) {
+            self.belts_lift();
             self.step_tube();
+            self.belts_settle();
         }
         self.pollution.step();
         self.reap();
@@ -767,6 +777,7 @@ impl Sprawl {
         }
         let params = &self.params;
         let (tube, rough, occ, traffic) = (&self.tube, &self.rough, &self.occ, &self.traffic);
+        let belts = &self.belts;
         let own_item = k % N_ITEMS;
         let map = if is_demand {
             &mut self.demand[k % N_ITEMS]
@@ -785,7 +796,11 @@ impl Sprawl {
         }
         let t = &mut map.t;
         let slow = |i: usize| -> f32 {
-            let s = speed(params, tube[i], rough[i]) * if occ[i] != 0 { 0.08 } else { 1.0 };
+            if belts.beneath(i, own_item) {
+                return CELL;
+            }
+            let (seen, across) = belts.seen(i, own_item, tube[i]);
+            let s = speed(params, seen, rough[i]) * across * if occ[i] != 0 { 0.08 } else { 1.0 };
             // Streams repel each other and attract their own, so a shared corridor
             // sorts into lanes instead of one mixed river.
             let own = traffic[i][own_item];
@@ -858,8 +873,13 @@ impl Sprawl {
                 continue;
             }
             let (ang, r2) = (self.rand(), self.rand());
-            let tube = self.tube_at(m.p);
             let c = self.cell(m.p);
+            let under = self.belts.beneath(c, m.item as usize);
+            let tube = if under {
+                self.params.tube_max
+            } else {
+                self.tube_at(m.p)
+            };
             let flow = Self::flow(&self.demand[m.item as usize], self.w, self.h, m.p);
             let v = BELT * speed(&self.params, tube, self.rough[c]);
             // Bare ground is a stumble; a vein is a clean run.
@@ -896,7 +916,11 @@ impl Sprawl {
                     let mut j = self.head[yy * self.w + xx];
                     while j != u32::MAX {
                         let o = self.motes[j as usize];
-                        if j as usize != i && !o.dead {
+                        if j as usize != i
+                            && !o.dead
+                            && !under
+                            && !self.belts.beneath(self.cell(o.p), o.item as usize)
+                        {
                             let dx = m.p[0] - o.p[0];
                             let dy = m.p[1] - o.p[1];
                             let d = dx.hypot(dy);
@@ -943,7 +967,10 @@ impl Sprawl {
             // Machines are solid to what they don't want.
             let mut p = [m.p[0] + mv[0], m.p[1] + mv[1]];
             let oc = self.occ[self.cell(p)];
-            if oc != 0 && !wants_at(self, oc, m.item) {
+            if oc != 0
+                && !wants_at(self, oc, m.item)
+                && !self.belts.beneath(self.cell(p), m.item as usize)
+            {
                 p = m.p;
             }
             p[0] = p[0].clamp(0.05, self.size[0] - 0.05);
@@ -1094,6 +1121,8 @@ impl Sprawl {
                 }
                 if let Some(j) = self.nearest(pos, reach, *item) {
                     self.motes[j].dead = true;
+                    self.belts.ate += 1;
+                    self.belts.ate_age += self.motes[j].age as u64;
                     // A queue at the mouth is what surplus looks like, so some of it is saved.
                     let queue = self.nearest(pos, reach, *item).is_some();
                     let o = &mut self.orgs[i];
@@ -1377,6 +1406,8 @@ impl Sprawl {
             }
             if let Some(j) = self.nearest(pos, reach, Item::Red) {
                 self.motes[j].dead = true;
+                self.belts.ate += 1;
+                self.belts.ate_age += self.motes[j].age as u64;
                 self.tally.consumed[Item::Red as usize] += 1;
                 let tick = self.tick;
                 let l = &mut self.labs[i];
@@ -1492,6 +1523,9 @@ impl Sprawl {
                 if dist(lab.pos, p) < lab.size / 2.0 + k.size / 2.0 + 1.0 {
                     clear = false;
                 }
+            }
+            if self.belts.on && self.over_trunk(p, k.size / 2.0) {
+                clear = false;
             }
             let a = self.rng_angle();
             let v = norm(d).unwrap_or([0.0; 2]);

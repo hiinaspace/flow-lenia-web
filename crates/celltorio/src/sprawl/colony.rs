@@ -142,6 +142,8 @@ pub struct Orders {
     pub wants: Stock,
     pub craft: Vec<Craft>,
     pub drop: Vec<(Item, u32)>,
+    /// A route to pay for and lay.
+    pub lay: Option<belts::Route>,
 }
 
 pub struct Player {
@@ -212,6 +214,9 @@ impl Sprawl {
             for _ in 0..(*n).min(have.saturating_sub(queued)) {
                 p.drop.push_back(*it);
             }
+        }
+        if let Some(r) = &o.lay {
+            self.lay_route(i, r);
         }
     }
 

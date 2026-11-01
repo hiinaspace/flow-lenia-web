@@ -249,3 +249,51 @@ The search also nearly switched off `stick` and `ridge`, the traffic memory adde
 lanes. Faster budding (`bud_every`, rank correlation with packs -0.52), keeping more
 `kin_max` and `drill_keep`, and longer `rot` went with better colonies, but these
 correlations share 90 noisy candidates and the search's own drift, so treat them as hints.
+
+## Laid belts (experiment)
+
+The constructor can pay for trunks instead of leaving all transport to item pressure.
+`brain_belts.rs` wraps the planner: a machine short of an input or backing up gets a
+4-connected tile route, from a uniform-cost search (A* with no heuristic, because the
+goal is a set of tiles) to the nearest maker, taker or trunk of that item. The cell gathers
+the plates and throws a spore that lays the route. Trunks are one tile wide, don't spread
+or thicken with use, and fade over about 20 min with no traffic. Other items see a trunk
+only as something slow to cross, so streams keep to their own. Off unless asked for.
+
+    nix-shell --run './target/release/celltorio sprawl belts 2400 trunks-thin 1 4 out/'
+    nix-shell -p ffmpeg --run './target/release/celltorio sprawl frontier video out.mp4 2400 trunks-thin 3'
+
+Modes are `trunks` (full pressure growth), `trunks-thin` (0.35x), `trunks-only` (0.1x),
+and the same with `tunnels`.
+
+From the game's data: 1.5 iron plates a tile (1 plate + 1 gear for 2 belts), 17.5 plates
+an underground pair, ends up to 5 tiles apart, and the 10-tile reach a cell has into a
+furnace. Hand-set: trunk level, fade, turn and crossing preferences, 30% of plates as the
+most belts may take, and time spent gathering.
+
+40 min, seeds 1-4, per seed. Items on trunk is the share of moving items on their own.
+
+| | Plain | `trunks` | `trunks-thin` | `trunks-only` |
+|---|--:|--:|--:|--:|
+| Packs/s, 30-40 min | 1.24 1.48 0.74 1.36 | 1.28 1.18 1.11 0.83 | 0.76 1.00 1.05 0.52 | 0.04 0.77 0.02 0.82 |
+| Items on trunk | - | 3 16 10 5% | 19 6 11 19% | 10 36 0 23% |
+| Vein width, tiles | 19 18 20 19 | 14 16 17 12 | 8 11 9 7 | 3 4 2 6 |
+| Vein length / spanning tree | 2.1 2.0 2.3 2.4 | 3.1 3.1 3.5 3.0 | 3.2 2.7 3.1 2.7 | 1.5 2.5 2.1 3.1 |
+| Mixed-stream area, tiles | 802 662 1054 867 | 562 819 713 608 | 589 575 425 446 | 179 408 52 870 |
+| Purity | .95 .97 .92 .93 | .96 .96 .95 .94 | .92 .94 .95 .93 | .95 .95 .98 .92 |
+| Seconds on the ground (stock / rate) | 120 174 149 155 | 148 182 187 99 | 123 157 147 111 | 104 106 187 155 |
+| Age when eaten, s | 58 78 119 83 | 76 103 114 52 | 66 87 77 90 | 74 59 133 106 |
+| Plates on belts | - | 23 20 21 24% | 20 12 18 28% | 30 27 35 20% |
+
+- **It looks like a base and costs about a third of the output.** `trunks-thin`
+  survives all four seeds and shows ruled ribbons with veins between them, at 0.52-1.05
+  packs/s against 0.74-1.48, medians 0.88 and 1.30.
+- **Most traffic still isn't on the trunks.** Even at `trunks-thin` it's at most a fifth.
+  The ribbons are a drawn overlay on laid tube, so the picture flatters how much of the
+  transport they do. Long coal lines stand nearly empty beside a busy vein.
+- **Pressure nearly off collapses half the time**: 4 of 8 runs over two variants, on
+  different seeds, so starting belts earlier didn't fix it. Why isn't established.
+- **Tunnels don't earn their cost yet.** On the two `tunnels-only` seeds that survived
+  there were 3 and 15 pairs and 0.67 and 0.61 packs/s, against 0.77 and 0.82 without.
+  Crossings were never the limit: 8-25 at-grade tiles in a whole colony.
+- **Budding still overbuilds**, and the piles of gears and plates around science remain.
