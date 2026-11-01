@@ -130,6 +130,9 @@ fn colony(who: &str, seed: u64) -> Colony {
         let text = std::fs::read_to_string(file).unwrap();
         s.params = celltorio::tune::from_json(&serde_json::from_str(&text).unwrap());
     }
+    if let Ok(text) = std::env::var("SPRAWL_LAB") {
+        s.enable_labs(celltorio::sprawl::labs::LabConfig::parse(&text), seed);
+    }
     if std::env::var_os("SPRAWL_NO_KILLERS").is_some() {
         s.params.waste_per_30s = u32::MAX;
     }
@@ -177,6 +180,9 @@ fn sprawl_frontier(args: &[String]) {
                                 c.s.balance().unwrap();
                                 let mut line = colony_line(&c.s, last, every * 5);
                                 line["seed"] = json!(seed);
+                                if let Some(lab) = c.s.lab_json() {
+                                    line["lab"] = lab;
+                                }
                                 line["ms"] = json!(t0.elapsed().as_secs_f64() * 1000.0 / t as f64);
                                 println!("{line}");
                                 last = c.s.labs.iter().map(|l| l.taken).sum();
@@ -259,6 +265,10 @@ fn sprawl_frontier(args: &[String]) {
                     );
                     c.text(7, 7, 2, &line, [0.0; 3]);
                     c.text(6, 6, 2, &line, [0.95; 3]);
+                    if let Some(hud) = s.lab_hud() {
+                        c.text(7, 25, 2, &hud, [0.0; 3]);
+                        c.text(6, 24, 2, &hud, [0.95; 3]);
+                    }
                     pipe.write_all(&c.rgb8()).unwrap();
                 }
             }

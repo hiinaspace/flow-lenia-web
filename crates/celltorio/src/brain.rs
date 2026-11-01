@@ -101,7 +101,10 @@ impl Planner {
     fn hand_science(s: &Sprawl, me: usize, o: &mut Orders) {
         let pl = &s.players[me];
         let (inv, p) = (&pl.inv, pl.p);
-        let lab = s.labs[0].pos;
+        // `lab_working` is always true without diegetic research, so this is labs[0] there.
+        let lab = (0..s.labs.len())
+            .find(|l| s.lab_working(*l))
+            .map_or(s.labs[0].pos, |l| s.labs[l].pos);
         let red = inv[Item::Red as usize];
         let made =
             red + s.research.packs + s.motes.iter().filter(|m| m.item == Item::Red).count() as u32;
@@ -188,7 +191,8 @@ impl Planner {
                     .map(|o| dist(o.pos, q))
                     .chain(s.labs.iter().map(|l| dist(l.pos, q)))
                     .fold(30.0, f32::min);
-                let v = room.min(8.0) - 0.02 * dist(q, [s.size[0] / 2.0, s.size[1] / 2.0]);
+                let v = room.min(8.0 + s.lab_moat())
+                    - 0.02 * dist(q, [s.size[0] / 2.0, s.size[1] / 2.0]);
                 if v > score {
                     score = v;
                     best = q;
@@ -216,7 +220,8 @@ impl Brain for Planner {
                 return o;
             }
         }
-        if s.labs.is_empty() {
+        let labs = (0..s.labs.len()).filter(|l| s.lab_working(*l)).count();
+        if labs == 0 {
             Self::build_lab(s, me, &mut o);
             return o;
         }
@@ -236,7 +241,7 @@ impl Brain for Planner {
             .iter()
             .filter(|m| m.item == Item::Red && m.idle > 120)
             .count();
-        if waiting > 4 * s.labs.len() && s.labs.len() < 24 {
+        if waiting > 4 * labs && labs < 24 {
             Self::build_lab(s, me, &mut o);
             return o;
         }

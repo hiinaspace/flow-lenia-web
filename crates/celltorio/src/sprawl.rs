@@ -15,6 +15,7 @@ use crate::{
 
 pub mod colony;
 pub mod fixture;
+pub mod labs;
 pub use colony::{Craft, Killer, Orders, Player, Research, TECHS};
 
 pub const CELL: f32 = 0.5;
@@ -314,6 +315,7 @@ pub struct Org {
     pub phase: f32,
     pub roots: Vec<Root>,
     pub dead: bool,
+    pub genes: labs::Genes,
 }
 
 impl Org {
@@ -373,6 +375,7 @@ pub struct Seed {
     pub cargo: Stock,
     pub stage: Stage,
     pub phase: f32,
+    pub genes: labs::Genes,
 }
 
 pub struct Tip {
@@ -395,6 +398,7 @@ pub struct Lab {
     pub last_taken: u64,
     /// Packs put by for casting.
     pub bank: u32,
+    pub genes: labs::Genes,
 }
 
 /// A travel-time map to everyone wanting or making one item. `T` is infinite
@@ -467,6 +471,8 @@ pub struct Sprawl {
     pub lab_every: u32,
     /// Spores cast by labs, per kind.
     pub casts: [u32; 7],
+    /// Diegetic research; `None` is the plain research bar.
+    pub lab_mode: Option<Box<labs::LabMode>>,
     rot_seen: Stock,
     next_id: u32,
     head: Vec<u32>,
@@ -533,6 +539,7 @@ impl Sprawl {
             killers: vec![],
             lab_every: 300,
             casts: [0; 7],
+            lab_mode: None,
             rot_seen: [0; N_ITEMS],
             next_id: 0,
             head: vec![u32::MAX; n],
@@ -567,6 +574,7 @@ impl Sprawl {
             taken: 0,
             last_taken: 0,
             bank: 0,
+            genes: labs::Genes::default(),
         });
         self.labs.len() - 1
     }
@@ -686,6 +694,7 @@ impl Sprawl {
         self.step_orgs();
         self.step_labs();
         self.step_casting();
+        self.step_lab_mode();
         self.step_seeds();
         self.step_tips();
         self.step_eggs();
@@ -1074,10 +1083,14 @@ impl Sprawl {
         for i in 0..self.orgs.len() {
             self.orgs[i].age += 1;
             self.orgs[i].since_bud += 1;
+            if self.orgs[i].genes.rogue > 0 {
+                continue;
+            }
             let kind = self.orgs[i].kind;
             let k = &KINDS[kind];
             let pos = self.orgs[i].pos;
             let reach = k.size / 2.0 + 0.9;
+            let boost = self.drill_boost(i, boost);
 
             // Mouths: each input takes one item per swing while there's room.
             let mut wanted: Vec<Item> = k.recipe.inputs.iter().map(|(it, _)| *it).collect();
@@ -1298,6 +1311,7 @@ impl Sprawl {
                         pos[1] + a.sin() * (k.size / 2.0 + 0.6),
                     ];
                     self.lay_seed(kind, at, cargo);
+                    self.seeds.last_mut().unwrap().genes = self.orgs[i].genes.inherit();
                 }
             }
         }
@@ -1352,6 +1366,7 @@ impl Sprawl {
             cargo,
             stage: Stage::Crawl,
             phase,
+            genes: labs::Genes::default(),
         });
     }
 
@@ -1359,7 +1374,7 @@ impl Sprawl {
         for i in 0..self.labs.len() {
             let (pos, reach) = (self.labs[i].pos, self.labs[i].size / 2.0 + 0.9);
             // Once it can cast, a lab with a queue at its door puts packs by.
-            if self.research.has(colony::SPORES)
+            if self.lab_can(i, colony::SPORES)
                 && self.labs[i].open
                 && self.labs[i].bank < 8
                 && self.tick.is_multiple_of(60)
@@ -1383,7 +1398,11 @@ impl Sprawl {
                 l.cool = l.every;
                 l.taken += 1;
                 l.last_taken = tick;
-                self.add_pack();
+                if self.lab_mode.is_some() {
+                    self.lab_pack(i);
+                } else {
+                    self.add_pack();
+                }
             }
         }
     }
@@ -1489,7 +1508,7 @@ impl Sprawl {
                 }
             }
             for lab in &self.labs {
-                if dist(lab.pos, p) < lab.size / 2.0 + k.size / 2.0 + 1.0 {
+                if dist(lab.pos, p) < lab.size / 2.0 + k.size / 2.0 + 1.0 + self.lab_moat() {
                     clear = false;
                 }
             }
@@ -1577,6 +1596,7 @@ impl Sprawl {
             phase: s.phase,
             roots,
             dead: false,
+            genes: s.genes,
         });
         self.stamp(self.orgs.len() - 1, true);
         // New roots look for what this kind wants and for who wants its product.

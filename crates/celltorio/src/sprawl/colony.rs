@@ -98,7 +98,7 @@ impl Research {
             TECHS[self.at].cost
         }
     }
-    fn pick(&mut self) {
+    pub(super) fn pick(&mut self) {
         self.at = (0..TECHS.len())
             .find(|t| !self.done[*t] && TECHS[*t].after.iter().all(|a| self.done[*a]))
             .unwrap_or(MINING);
@@ -160,6 +160,7 @@ pub struct Player {
     mouth: u32,
     pub phase: f32,
     pub label: &'static str,
+    pub genes: labs::Genes,
 }
 
 const PLAYER_SPEED: f32 = 5.0;
@@ -195,6 +196,7 @@ impl Sprawl {
             mouth: 0,
             phase,
             label,
+            genes: labs::Genes::default(),
         });
         self.players.len() - 1
     }
@@ -325,14 +327,17 @@ impl Sprawl {
             }
             Craft::Spore(kind, to) => {
                 self.lay_seed(kind, pos, cargo);
-                self.seeds.last_mut().unwrap().stage = Stage::Fly(to);
+                let seed = self.seeds.last_mut().unwrap();
+                seed.stage = Stage::Fly(to);
+                seed.genes = self.players[i].genes.inherit();
             }
             Craft::Lab(at) => {
                 for (it, n) in LAB_COST {
                     self.tally.consumed[*it as usize] += *n;
                 }
                 let every = self.lab_every;
-                self.lab(at, every);
+                let lab = self.lab(at, every);
+                self.labs[lab].genes = self.players[i].genes.inherit();
             }
         }
     }
@@ -481,7 +486,8 @@ impl Sprawl {
         let tick = self.tick;
         if self.research.has(SPORES) && tick.is_multiple_of(20 * TPS as u64) {
             for l in 0..self.labs.len() {
-                if self.labs[l].bank < SPORE_PACKS || !self.labs[l].open {
+                if self.labs[l].bank < SPORE_PACKS || !self.labs[l].open || !self.lab_can(l, SPORES)
+                {
                     continue;
                 }
                 let Some(kind) = self.shortage() else {
@@ -496,7 +502,9 @@ impl Sprawl {
                 let mut cargo = [0; N_ITEMS];
                 cargo[Item::Red as usize] = SPORE_PACKS;
                 self.lay_seed(kind, self.labs[l].pos, cargo);
-                self.seeds.last_mut().unwrap().stage = Stage::Fly(to);
+                let seed = self.seeds.last_mut().unwrap();
+                seed.stage = Stage::Fly(to);
+                seed.genes = self.labs[l].genes.inherit();
                 self.casts[kind] += 1;
             }
         }
@@ -539,7 +547,9 @@ impl Sprawl {
         let Some(target) = target else {
             return;
         };
-        let Some(l) = self.labs.iter().position(|l| l.bank >= 1 && l.open) else {
+        let Some(l) = (0..self.labs.len())
+            .find(|l| self.labs[*l].bank >= 1 && self.labs[*l].open && self.lab_can(*l, KILLERS))
+        else {
             return;
         };
         self.labs[l].bank -= 1;
