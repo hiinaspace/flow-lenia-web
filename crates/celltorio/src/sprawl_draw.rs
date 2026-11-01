@@ -1,8 +1,19 @@
 //! Draws a `Sprawl`. Reads it and never writes to it.
 
 use crate::render::{Canvas, hue, item_colour, mix, noise};
+use crate::sprawl::colony::MINING;
+use crate::sprawl::labs::{Genes, LabMode};
 use crate::sprawl::{CELL, KINDS, Org, Player, Sprawl, Stage};
 use crate::{Item, Status};
+
+/// Automation, spore casting, phagocytes, logistics, mining.
+const TECH_COLOUR: [[f32; 3]; 5] = [
+    [0.25, 0.9, 1.0],
+    [0.4, 1.0, 0.35],
+    [1.0, 0.55, 0.15],
+    [0.55, 0.55, 1.0],
+    [1.0, 0.85, 0.2],
+];
 
 type C3 = [f32; 3];
 
@@ -418,6 +429,9 @@ fn draw_org(c: &mut Canvas, s: &Sprawl, o: &Org, t: f32) {
         k.size * (0.14 + 0.08 * o.fraction().min(1.0)),
         o.phase,
     );
+    if s.lab_mode.is_some() {
+        genes_on(c, o.pos, k.size / 2.0, o.genes, o.phase, t);
+    }
     let mut held = vec![];
     for it in crate::ITEMS {
         for _ in 0..(o.input[it as usize] + o.larder[it as usize]) {
@@ -545,6 +559,70 @@ fn belts(c: &mut Canvas, s: &Sprawl) {
     }
 }
 
+/// Which techs a body carries, as beads on its rim, a gold ring for mining, and
+/// for a rogue a dark thorned crown.
+fn genes_on(c: &mut Canvas, p: [f32; 2], r: f32, g: Genes, phase: f32, t: f32) {
+    if g.rogue > 0 {
+        let pulse = 0.6 + 0.4 * (t * 3.0 + phase).sin();
+        // Black and white, because science cells are already crimson.
+        c.disc(p, r * 1.1, [0.01, 0.0, 0.02], 1.0);
+        for n in 0..9 {
+            let a = n as f32 / 9.0 * std::f32::consts::TAU + phase + t * 0.4;
+            let tip = r + 0.9 + 0.3 * pulse;
+            c.capsule(
+                p,
+                [p[0] + a.cos() * tip, p[1] + a.sin() * tip],
+                0.13,
+                [0.95, 0.9, 1.0],
+                1.0,
+            );
+        }
+        c.disc(p, r * 0.5, [1.0, 0.1, 0.5], pulse);
+        return;
+    }
+    if g.mining > 0 {
+        for n in 0..32 {
+            let a = n as f32 / 32.0 * std::f32::consts::TAU;
+            let q = [p[0] + a.cos() * (r + 0.28), p[1] + a.sin() * (r + 0.28)];
+            c.disc(q, 0.05 + 0.03 * g.mining as f32, TECH_COLOUR[MINING], 1.0);
+        }
+    }
+    for (tech, col) in TECH_COLOUR.iter().enumerate().take(MINING) {
+        if g.has(tech) {
+            let a = tech as f32 / 4.0 * std::f32::consts::TAU + std::f32::consts::FRAC_PI_4;
+            let q = [p[0] + a.cos() * r * 0.72, p[1] + a.sin() * r * 0.72];
+            c.disc(q, 0.24, [0.02, 0.02, 0.03], 1.0);
+            c.disc(q, 0.17, *col, 1.0);
+        }
+    }
+}
+
+fn lab_bodies(c: &mut Canvas, m: &LabMode, t: f32) {
+    for k in &m.cofactors {
+        // A short twisted rod in its tech's colour.
+        let a = k.phase + t * 2.5;
+        let d = [a.cos() * 0.38, a.sin() * 0.38];
+        let (from, to) = (
+            [k.p[0] - d[0], k.p[1] - d[1]],
+            [k.p[0] + d[0], k.p[1] + d[1]],
+        );
+        let col = TECH_COLOUR[k.tech];
+        c.disc(k.p, 0.42, col, 0.22);
+        c.capsule(from, to, 0.19, [0.02, 0.02, 0.03], 1.0);
+        c.capsule(from, to, 0.12, col, 1.0);
+    }
+    for h in &m.hunters {
+        let spin = t * 6.0 + h.phase;
+        for n in 0..6 {
+            let a = n as f32 / 6.0 * std::f32::consts::TAU + spin;
+            let q = [h.p[0] + a.cos() * 1.1, h.p[1] + a.sin() * 1.1];
+            c.capsule(h.p, q, 0.07, [0.95, 0.9, 0.75], 0.9);
+        }
+        c.disc(h.p, 0.42, [0.05, 0.03, 0.12], 1.0);
+        c.disc(h.p, 0.26, [0.75, 0.85, 1.0], 1.0);
+    }
+}
+
 pub fn draw(c: &mut Canvas, bg: &Backdrop, s: &Sprawl) {
     debug_assert_eq!(bg.w, c.w);
     c.px.copy_from_slice(&bg.px);
@@ -605,6 +683,12 @@ pub fn draw(c: &mut Canvas, bg: &Backdrop, s: &Sprawl) {
             1.0,
         );
         c.disc(l.pos, 0.6, hue(0.72, 0.1, 320.0), 0.9);
+        if s.lab_mode.is_some() && l.open {
+            genes_on(c, l.pos, l.size / 2.0, l.genes, 1.0, t);
+        }
+    }
+    if let Some(m) = &s.lab_mode {
+        lab_bodies(c, m, t);
     }
     biter_bodies(c, s, t);
     for k in &s.killers {

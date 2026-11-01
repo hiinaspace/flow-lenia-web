@@ -27,6 +27,7 @@ pub fn hold_fixture(hold: bool) -> serde_json::Value {
         cargo: [0; N_ITEMS],
         stage: Stage::Crawl,
         phase: 0.0,
+        genes: Default::default(),
     };
     for (x, y) in [
         (6.0, 8.0),
