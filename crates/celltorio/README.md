@@ -231,7 +231,7 @@ What it didn't fix is more useful than what it did:
 - **Sloshing is not a throughput setting.** Items still wait about 2 min against a 45 s
   target, and no setting got near it.
 - **Machine ratios don't respond to these settings at all.** At 1.27 packs/s tuned
-  colonies run about 2x the labs' science cells, 3-4x the drills, 5x the furnaces and 13x
+  colonies run about 2x the science cells, 3-5x the drills, 5x the furnaces and 13x
   the gears the recipes need. That points at the planner's `shortage()`, which reads a
   machine waiting on delivery as a shortage of machines, rather than at the veins.
 - **No main bus, though `crowd` gets partway.** It is how much streams repel each other.
