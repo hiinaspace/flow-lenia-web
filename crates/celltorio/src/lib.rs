@@ -7,6 +7,7 @@
 //! `render`, which read the world and can't change it.
 
 pub mod brain;
+pub mod brain_belts;
 pub mod render;
 pub mod scenes;
 pub mod soft;
