@@ -1,0 +1,247 @@
+-- Executes the brain's ops at fixed ticks, so a logged run replays exactly in the client.
+local replay_ok, replay = pcall(require, "replay")
+local RED = "automation-science-pack"
+
+local function surf() return game.surfaces[1] end
+local status_name = {}
+for k, v in pairs(defines.entity_status) do status_name[v] = k end
+
+local function clear(area)
+  local s = surf()
+  for _, e in pairs(s.find_entities_filtered{area = area, type = {"tree", "simple-entity"}}) do e.destroy() end
+end
+
+local function place(id, spec, half)
+  local p = spec.position
+  clear{{p[1] - half[1], p[2] - half[2]}, {p[1] + half[1], p[2] + half[2]}}
+  spec.force = "player"
+  local e = surf().create_entity(spec)
+  if e then storage.ents[id] = e end
+  return e ~= nil
+end
+
+-- Contents of a belt-like entity go on the ground. Factorio deletes them otherwise.
+local function spill_contents(e)
+  local s = surf()
+  if e.type == "inserter" then
+    local h = e.held_stack
+    if h.valid_for_read then s.spill_item_stack{position = e.position, stack = {name = h.name, count = h.count}, allow_belts = false} end
+    return
+  end
+  if e.get_max_transport_line_index == nil then return end
+  for i = 1, e.get_max_transport_line_index() do
+    for _, c in pairs(e.get_transport_line(i).get_contents()) do
+      s.spill_item_stack{position = e.position, stack = {name = c.name, count = c.count}, allow_belts = false}
+    end
+  end
+end
+
+local apply = {}
+function apply.setup(op)
+  local s, f = surf(), game.forces.player
+  s.always_day = true
+  pcall(function() s.show_clouds = false end)
+  s.request_to_generate_chunks({0, 0}, op[2] / 32 + 2)
+  s.force_generate_chunk_requests()
+  f.chart(s, {{-op[2], -op[2]}, {op[2], op[2]}})
+  for _, t in pairs{"steam-power", "electronics", "automation-science-pack", "logistics"} do
+    if f.technologies[t] then f.technologies[t].researched = true end
+  end
+  storage.research_on = true
+  return true
+end
+function apply.b(op) return place(op[2], {name = "transport-belt", position = {op[3], op[4]}, direction = op[5]}, {0.5, 0.5}) end
+function apply.u(op) return place(op[2], {name = "underground-belt", position = {op[3], op[4]}, direction = op[5], type = op[6]}, {0.5, 0.5}) end
+function apply.i(op)
+  local ok = place(op[2], {name = "slime-inserter", position = {op[3], op[4]}, direction = op[5]}, {0.5, 0.5})
+  if ok and op[6] then
+    local e = storage.ents[op[2]]
+    e.use_filters = true
+    e.set_filter(1, op[6])
+  end
+  return ok
+end
+function apply.m(op)
+  local half = op[3] == "slime-furnace" and {1, 1} or {1.5, 1.5}
+  local ok = place(op[2], {name = op[3], position = {op[4], op[5]}, direction = op[6]}, half)
+  if ok then
+    local e = storage.ents[op[2]]
+    if e.type == "mining-drill" then
+      e.set_filter(1, op[7])
+    elseif op[7] then
+      e.set_recipe(op[7])
+    end
+    storage.machines[op[2]] = e
+  end
+  return ok
+end
+-- Splitter over an existing belt: op[3] is the belt id it replaces.
+function apply.sp(op)
+  local old = storage.ents[op[3]]
+  local items = {}
+  if old and old.valid then
+    for i = 1, 2 do for _, c in pairs(old.get_transport_line(i).get_contents()) do items[#items + 1] = c end end
+    old.destroy()
+  end
+  local ok = place(op[2], {name = "splitter", position = {op[4], op[5]}, direction = op[6]}, {1, 1})
+  if ok then
+    local e = storage.ents[op[2]]
+    for _, c in pairs(items) do
+      for _ = 1, c.count do
+        if not e.get_transport_line(1).insert_at_back({name = c.name, count = 1}) then break end
+      end
+    end
+  end
+  return ok
+end
+function apply.x(op)
+  local e = storage.ents[op[2]]
+  if not (e and e.valid) then return false end
+  spill_contents(e)
+  storage.machines[op[2]] = nil
+  storage.ents[op[2]] = nil
+  return e.destroy()
+end
+-- Throw one unwanted item off a belt end, keeping any item in op[3].
+function apply.spit(op)
+  local e = storage.ents[op[2]]
+  if not (e and e.valid) then return false end
+  for i = 1, 2 do
+    local line = e.get_transport_line(i)
+    for _, c in pairs(line.get_contents()) do
+      if c.name ~= op[3] then
+        line.remove_item{name = c.name, count = 1}
+        surf().spill_item_stack{position = e.position, stack = {name = c.name, count = 1}, allow_belts = false}
+        storage.spat = (storage.spat or 0) + 1
+        return true
+      end
+    end
+  end
+  return false
+end
+function apply.frames(op) storage.frames = op[2]; return true end
+
+local function run_ops(ops, out)
+  for i, op in ipairs(ops) do
+    local ok, res = pcall(apply[op[1]], op)
+    if not ok then log("op failed: " .. tostring(res)) end
+    if out then out[i] = (ok and res) and 1 or 0 end
+  end
+end
+
+local function shoot()
+  local fr = storage.frames
+  if not (fr and game.tick % fr.every == 0) then return end
+  local p = game.connected_players[1]
+  if not p then return end
+  local i = math.floor(game.tick / fr.every)
+  local c = fr.cam[i + 1]
+  if not c then
+    if not storage.done then storage.done = true; helpers.write_file("done.txt", "1") end
+    return
+  end
+  game.take_screenshot{by_player = p, surface = surf(), position = {c[1], c[2]}, resolution = {1920, 1080}, zoom = c[3],
+    path = string.format("frames/%06d.jpg", i), show_entity_info = false, show_gui = false, quality = 88}
+end
+
+-- Any red-only technology. Once none are left, forget the first so the labs keep working.
+local function next_research()
+  local f = game.forces.player
+  if not storage.research_on or f.current_research then return end
+  local first
+  for _, t in pairs(f.technologies) do
+    local red = #t.research_unit_ingredients > 0
+    for _, u in pairs(t.research_unit_ingredients) do if u.name ~= RED then red = false end end
+    if red and t.enabled then
+      first = first or t
+      local req = true
+      for _, q in pairs(t.prerequisites) do if not q.researched then req = false end end
+      if req and not t.researched then f.add_research(t.name); return end
+    end
+  end
+  if first then first.researched = false; f.add_research(first.name) end
+end
+
+script.on_init(function()
+  storage.ents, storage.machines, storage.queue, storage.results = {}, {}, {}, {}
+  if remote.interfaces["freeplay"] then
+    remote.call("freeplay", "set_disable_crashsite", true)
+    remote.call("freeplay", "set_skip_intro", true)
+  end
+end)
+
+script.on_event(defines.events.on_tick, function()
+  if storage.need_spectator then
+    local p = game.players[1]
+    if p then p.set_controller{type = defines.controllers.spectator}; storage.need_spectator = false end
+  end
+  if replay_ok and replay.ops then
+    local r = replay.ops[game.tick]
+    if r then run_ops(helpers.json_to_table(r), nil) end
+    -- Pack counts at the ticks the live run logged, to check the replay stayed in step.
+    if replay.check[game.tick] then
+      local st = game.forces.player.get_item_production_statistics(surf())
+      helpers.write_file("check.txt", game.tick .. " " .. st.get_input_count(RED) .. " " .. st.get_output_count(RED) .. "\n", true)
+    end
+    if not storage.frames then
+      storage.frames = {every = replay.every, cam = helpers.json_to_table(replay.cam)}
+      storage.need_spectator = true
+      game.speed = replay.speed
+    end
+  elseif #storage.queue > 0 then
+    storage.applied = game.tick
+    storage.results = {}
+    run_ops(storage.queue, storage.results)
+    storage.queue = {}
+  end
+  if game.tick % 60 == 0 then next_research() end
+  shoot()
+end)
+
+local cmd = {}
+local function out(t) rcon.print(helpers.table_to_json(t)) end
+function cmd.ops(a) for _, op in ipairs(a.ops) do table.insert(storage.queue, op) end; out{queued = #storage.queue} end
+function cmd.pause(a) game.tick_paused = a.v; out{tick = game.tick} end
+function cmd.speed(a) game.speed = a.v; out{ok = true} end
+function cmd.step(a) game.ticks_to_run = a.n; out{ok = true} end
+function cmd.results() out{tick = game.tick, applied = storage.applied, results = storage.results, ran = game.ticks_to_run} end
+function cmd.map(a)
+  local s, r = surf(), a.r
+  local water, ore = {}, {}
+  for _, t in pairs(s.find_tiles_filtered{area = {{-r, -r}, {r, r}}, collision_mask = "water_tile"}) do
+    water[#water + 1] = t.position.x; water[#water + 1] = t.position.y
+  end
+  for _, e in pairs(s.find_entities_filtered{area = {{-r, -r}, {r, r}}, type = "resource"}) do
+    ore[#ore + 1] = {e.name, math.floor(e.position.x), math.floor(e.position.y)}
+  end
+  out{water = water, ore = ore}
+end
+function cmd.read(a)
+  local f, s = game.forces.player, surf()
+  local ms = {}
+  for id, e in pairs(storage.machines) do
+    if e.valid then
+      ms[#ms + 1] = {id, status_name[e.status] or "?", (e.type == "assembling-machine" or e.type == "furnace") and e.products_finished or 0}
+    end
+  end
+  local peek = {}
+  for _, id in ipairs(a.peek or {}) do
+    local e = storage.ents[id]
+    local c = {}
+    if e and e.valid and e.get_max_transport_line_index then
+      for i = 1, 2 do for _, it in pairs(e.get_transport_line(i).get_contents()) do c[it.name] = (c[it.name] or 0) + it.count end end
+    end
+    peek[#peek + 1] = {id, c}
+  end
+  local st = f.get_item_production_statistics(s)
+  local researched = 0
+  for _, t in pairs(f.technologies) do if t.researched then researched = researched + 1 end end
+  out{tick = game.tick, machines = ms, peek = peek, made = st.get_input_count(RED), used = st.get_output_count(RED),
+    research = f.current_research and f.current_research.name, progress = f.research_progress, researched = researched,
+    automation = f.technologies["automation"].researched, ground = s.count_entities_filtered{name = "item-on-ground"}, spat = storage.spat or 0}
+end
+commands.add_command("colony", "", function(c)
+  local a = helpers.json_to_table(c.parameter or "{}") or {}
+  local ok, err = pcall(cmd[a.c], a)
+  if not ok then rcon.print("ERR " .. tostring(err)) end
+end)
