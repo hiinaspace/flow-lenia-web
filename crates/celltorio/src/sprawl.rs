@@ -13,6 +13,7 @@ use crate::{
     N_ITEMS, RED_SCIENCE, Recipe, Status, Stock, TPS,
 };
 
+pub mod biters;
 pub mod colony;
 pub mod fixture;
 pub mod slag;
@@ -472,6 +473,8 @@ pub struct Sprawl {
     pub research: Research,
     pub players: Vec<Player>,
     pub killers: Vec<Killer>,
+    /// Nests and biters, when a colony has them.
+    pub biters: Option<Box<biters::Biters>>,
     /// Ticks between packs for a lab the player builds.
     pub lab_every: u32,
     /// Spores cast by labs, per kind.
@@ -541,6 +544,7 @@ impl Sprawl {
             research: Research::off(),
             players: vec![],
             killers: vec![],
+            biters: None,
             lab_every: 300,
             casts: [0; 7],
             rot_seen: [0; N_ITEMS],
@@ -701,6 +705,7 @@ impl Sprawl {
         self.step_labs();
         self.step_pits();
         self.step_casting();
+        self.step_biters();
         self.step_seeds();
         self.step_tips();
         self.step_eggs();
