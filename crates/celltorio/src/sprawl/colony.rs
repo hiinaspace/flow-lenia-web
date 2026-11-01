@@ -405,9 +405,27 @@ impl Sprawl {
             if !self.kind_open(kind) {
                 continue;
             }
-            let hungry = self.hungry(k.recipe.output.0) as f32;
+            let item = k.recipe.output.0;
+            let mut hungry = self.hungry(item) as f32;
+            let rule = self.params.short_rule;
+            if rule >= 1 {
+                hungry -= self.motes.iter().filter(|m| m.item == item).count() as f32;
+            }
             if hungry < 1.0 {
                 continue;
+            }
+            // A maker standing idle wants inputs, not company.
+            if rule >= 2 {
+                let (mut sum, mut n) = (0.0, 0.0);
+                for o in self.orgs.iter().filter(|o| o.kind == kind) {
+                    if o.status != Status::Depleted {
+                        sum += o.util;
+                        n += 1.0;
+                    }
+                }
+                if n > 0.0 && sum / n < 0.6 {
+                    continue;
+                }
             }
             let making = self.orgs.iter().filter(|o| o.kind == kind).count()
                 + self.seeds.iter().filter(|s| s.kind == kind).count();

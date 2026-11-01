@@ -381,6 +381,21 @@ pub fn from_json(v: &serde_json::Value) -> Params {
             (k.set)(&mut p, x);
         }
     }
+    if let Some(x) = v["rot_age"].as_u64() {
+        p.rot_age = x as u32;
+    }
+    if let Some(x) = v["mouth"].as_u64() {
+        p.mouth = x as usize;
+    }
+    if let Some(x) = v["cap"].as_f64() {
+        p.cap = x as f32;
+    }
+    if let Some(x) = v["short_rule"].as_u64() {
+        p.short_rule = x as u32;
+    }
+    if let Some(x) = v["bud_util"].as_f64() {
+        p.bud_util = x as f32;
+    }
     p
 }
 

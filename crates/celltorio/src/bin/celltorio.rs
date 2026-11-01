@@ -113,6 +113,11 @@ fn sprawl(args: &[String]) {
             args[5].parse().unwrap(),
             args[6].parse().unwrap(),
         ),
+        Some("fixture") => {
+            for hold in [false, true] {
+                println!("{}", celltorio::sprawl::fixture::hold_fixture(hold));
+            }
+        }
         Some("lanes") => sprawl_lanes(args[1].parse().unwrap()),
         Some("video") => sprawl_video(&args[1], &args[2], seed(3)),
         _ => eprintln!("sprawl run | still | video"),

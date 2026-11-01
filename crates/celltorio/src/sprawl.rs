@@ -14,6 +14,7 @@ use crate::{
 };
 
 pub mod colony;
+pub mod fixture;
 pub use colony::{Craft, Killer, Orders, Player, Research, TECHS};
 
 pub const CELL: f32 = 0.5;
@@ -163,6 +164,17 @@ pub struct Params {
     pub tip_fork: f32,
     /// Travel time in seconds at which a site scores a half.
     pub site_t: f32,
+    /// Items of one kind a machine's mouth tolerates close by before it holds its
+    /// output, so a full vein stops the machine behind it.
+    pub mouth: usize,
+    /// Items of one kind a full vein holds per cell, or 0 for no limit. Bare ground
+    /// holds one.
+    pub cap: f32,
+    /// What counts as a shortage. 0: any hungry taker. 1: takers beyond the items
+    /// already on their way. 2: and the existing makers must be busy.
+    pub short_rule: u32,
+    /// How busy a machine has to have been lately before it may bud.
+    pub bud_util: f32,
 }
 
 impl Params {
@@ -242,6 +254,10 @@ impl Default for Params {
             drill_keep: 4,
             tip_fork: 0.0035,
             site_t: 25.0,
+            mouth: usize::MAX,
+            cap: 0.0,
+            short_rule: 0,
+            bud_util: 0.0,
         }
     }
 }
@@ -454,6 +470,8 @@ pub struct Sprawl {
     rot_seen: Stock,
     next_id: u32,
     head: Vec<u32>,
+    /// Items of each kind per cell, kept right as items move within a tick.
+    load: Vec<[u16; N_ITEMS]>,
     scratch: Vec<f32>,
     scratch_tint: Vec<[f32; 3]>,
     scratch_traffic: Vec<Stock32>,
@@ -518,6 +536,7 @@ impl Sprawl {
             rot_seen: [0; N_ITEMS],
             next_id: 0,
             head: vec![u32::MAX; n],
+            load: vec![[0; N_ITEMS]; n],
             scratch: vec![0.0; n],
             scratch_tint: vec![[0.0; 3]; n],
             scratch_traffic: vec![[0.0; N_ITEMS]; n],
@@ -681,8 +700,10 @@ impl Sprawl {
         self.head.iter_mut().for_each(|h| *h = u32::MAX);
         self.next.resize(self.motes.len(), u32::MAX);
         self.idle_cells.iter_mut().for_each(Vec::clear);
+        self.load.iter_mut().for_each(|l| *l = [0; N_ITEMS]);
         for i in 0..self.motes.len() {
             let c = self.cell(self.motes[i].p);
+            self.load[c][self.motes[i].item as usize] += 1;
             self.next[i] = self.head[c];
             self.head[c] = i as u32;
             if self.motes[i].idle > 180 {
@@ -843,12 +864,15 @@ impl Sprawl {
             let v = BELT * speed(&self.params, tube, self.rough[c]);
             // Bare ground is a stumble; a vein is a clean run.
             let wander = 0.55 * (1.0 - (tube / 0.4).min(1.0)) + 0.1;
+            let holds = self.params.cap > 0.0;
             let noise = (ang - 0.5) * std::f32::consts::TAU;
             let dir = match flow {
                 Some(f) => {
                     let (s, co) = (noise * wander).sin_cos();
                     [f[0] * co - f[1] * s, f[0] * s + f[1] * co]
                 }
+                // With nobody to go to, a held item waits where it is.
+                None if holds => [0.0, 0.0],
                 None => [noise.cos() * 0.3, noise.sin() * 0.3],
             };
             // Stay on the ridge of a vein.
@@ -924,6 +948,19 @@ impl Sprawl {
             }
             p[0] = p[0].clamp(0.05, self.size[0] - 0.05);
             p[1] = p[1].clamp(0.05, self.size[1] - 0.05);
+            if holds {
+                let to = self.cell(p);
+                if to != c {
+                    let there = self.tube[to];
+                    let room = 1.0 + self.params.cap * there / (there + self.params.half);
+                    if self.load[to][m.item as usize] as f32 >= room {
+                        p = m.p;
+                    } else {
+                        self.load[c][m.item as usize] -= 1;
+                        self.load[to][m.item as usize] += 1;
+                    }
+                }
+            }
             // Getting somewhere is what counts: jostling sideways in a queue isn't.
             let moved = flow.map_or(0.0, |f| (p[0] - m.p[0]) * f[0] + (p[1] - m.p[1]) * f[1]);
             let stuck = flow.is_none() || moved < 0.25 * want;
@@ -1006,7 +1043,21 @@ impl Sprawl {
         n
     }
 
+    fn own_near(&self, p: [f32; 2], item: Item) -> usize {
+        let c = self.cell(p);
+        let (cx, cy) = (c % self.w, c / self.w);
+        let mut n = 0;
+        for y in cy.saturating_sub(1)..=(cy + 1).min(self.h - 1) {
+            for x in cx.saturating_sub(1)..=(cx + 1).min(self.w - 1) {
+                n += self.load[y * self.w + x][item as usize] as usize;
+            }
+        }
+        n
+    }
+
     fn spawn_mote(&mut self, p: [f32; 2], item: Item) {
+        let c = self.cell(p);
+        self.load[c][item as usize] += 1;
         self.motes.push(Mote {
             p,
             item,
@@ -1160,7 +1211,7 @@ impl Sprawl {
                     pos[0] + d[0] * (k.size / 2.0 + 0.45),
                     pos[1] + d[1] * (k.size / 2.0 + 0.45),
                 ];
-                if self.crowd_near(at) < 9 {
+                if self.crowd_near(at) < 9 && self.own_near(at, item) < self.params.mouth {
                     self.spawn_mote(at, item);
                     let o = &mut self.orgs[i];
                     o.output -= 1;
@@ -1228,6 +1279,7 @@ impl Sprawl {
                 && o.since_bud > self.params.bud_every * tps
                 && o.clog == 0
                 && o.status == Status::Working
+                && o.util >= self.params.bud_util
                 && self.orgs.len() + self.seeds.len() < self.params.machines_max
                 && !self.glut(item)
             {
