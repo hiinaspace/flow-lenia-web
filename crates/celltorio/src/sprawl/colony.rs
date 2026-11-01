@@ -111,6 +111,7 @@ pub enum Craft {
     Science,
     Spore(usize, [f32; 2]),
     Lab([f32; 2]),
+    Pit([f32; 2]),
 }
 
 pub const LAB_COST: &[(Item, u32)] = &[(Item::Gear, 5), (Item::CopperPlate, 5)];
@@ -122,6 +123,7 @@ impl Craft {
             Craft::Science => RED_SCIENCE.inputs,
             Craft::Spore(k, _) => KINDS[*k].cost,
             Craft::Lab(_) => LAB_COST,
+            Craft::Pit(_) => slag::PIT_COST,
         }
     }
     fn seconds(&self) -> f32 {
@@ -130,6 +132,7 @@ impl Craft {
             Craft::Science => 5.0,
             Craft::Spore(..) => 2.0,
             Craft::Lab(_) => 4.0,
+            Craft::Pit(_) => 2.0,
         }
     }
 }
@@ -334,6 +337,16 @@ impl Sprawl {
                 let every = self.lab_every;
                 self.lab(at, every);
             }
+            Craft::Pit(at) => {
+                for (it, n) in slag::PIT_COST {
+                    self.tally.consumed[*it as usize] += *n;
+                }
+                self.pits.push(Pit {
+                    pos: at,
+                    held: 0,
+                    cool: 0,
+                });
+            }
         }
     }
 
@@ -408,7 +421,7 @@ impl Sprawl {
             let item = k.recipe.output.0;
             let mut hungry = self.hungry(item) as f32;
             let rule = self.params.short_rule;
-            if rule >= 1 {
+            if rule == 1 || rule == 2 {
                 hungry -= self.motes.iter().filter(|m| m.item == item).count() as f32;
             }
             if hungry < 1.0 {
@@ -423,7 +436,8 @@ impl Sprawl {
                         n += 1.0;
                     }
                 }
-                if n > 0.0 && sum / n < 0.6 {
+                let busy = if rule == 3 { 0.75 } else { 0.6 };
+                if n > 0.0 && sum / n < busy {
                     continue;
                 }
             }

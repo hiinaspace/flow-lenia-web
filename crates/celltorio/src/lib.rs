@@ -15,7 +15,7 @@ pub mod sprawl_draw;
 pub mod tune;
 
 pub const TPS: f64 = 60.0;
-pub const N_ITEMS: usize = 7;
+pub const N_ITEMS: usize = 8;
 /// Belt speed in tiles per tick, and the gap between item centres on one lane.
 pub const BELT_SPEED: f32 = 0.03125;
 pub const GAP: f32 = 0.25;
@@ -30,6 +30,7 @@ pub enum Item {
     CopperPlate,
     Gear,
     Red,
+    Slag,
 }
 
 pub const ITEMS: [Item; N_ITEMS] = [
@@ -40,6 +41,7 @@ pub const ITEMS: [Item; N_ITEMS] = [
     Item::CopperPlate,
     Item::Gear,
     Item::Red,
+    Item::Slag,
 ];
 
 pub type Stock = [u32; N_ITEMS];

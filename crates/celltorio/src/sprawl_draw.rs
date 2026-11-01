@@ -176,7 +176,7 @@ fn glyph(c: &mut Canvas, p: [f32; 2], d: [f32; 2], item: Item, r: f32, seed: f32
     let col = item_colour(item);
     let dark = mix(col, [0.02, 0.02, 0.03], 0.65);
     match item {
-        Item::IronOre | Item::CopperOre | Item::Coal => {
+        Item::IronOre | Item::CopperOre | Item::Coal | Item::Slag => {
             let (s, co) = seed.sin_cos();
             let (a, b) = ([co, s], [-s, co]);
             c.disc(p, r * 1.15, [0.03, 0.03, 0.04], 0.7);
@@ -395,6 +395,19 @@ pub fn draw(c: &mut Canvas, bg: &Backdrop, s: &Sprawl) {
     }
     for o in &s.orgs {
         draw_org(c, s, o, t);
+    }
+    for p in &s.pits {
+        let r = p.radius();
+        c.polygon(
+            &blob(p.pos, r, 1.0, 0.0, 0.03, 9.0),
+            hue(0.62, 0.025, 80.0),
+            1.0,
+        );
+        c.polygon(
+            &blob(p.pos, r * 0.62, 0.8, 0.0, 0.05, 6.0),
+            hue(0.2, 0.02, 60.0),
+            1.0,
+        );
     }
     for l in &s.labs {
         let flash = 1.0 - ((s.tick - l.last_taken.min(s.tick)) as f32 / 15.0).min(1.0);

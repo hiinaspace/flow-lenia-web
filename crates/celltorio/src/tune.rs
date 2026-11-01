@@ -393,6 +393,9 @@ pub fn from_json(v: &serde_json::Value) -> Params {
     if let Some(x) = v["short_rule"].as_u64() {
         p.short_rule = x as u32;
     }
+    if let Some(x) = v["slag_every"].as_u64() {
+        p.slag_every = x as u32;
+    }
     if let Some(x) = v["bud_util"].as_f64() {
         p.bud_util = x as f32;
     }

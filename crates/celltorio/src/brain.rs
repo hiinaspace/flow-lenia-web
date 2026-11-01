@@ -2,6 +2,7 @@
 //! and hands back `Orders`, so a keyboard or an outside AI can take the same seat.
 
 use crate::sprawl::colony::{AUTOMATION, LAB_COST};
+use crate::sprawl::slag::PIT_COST;
 use crate::sprawl::{Craft, KINDS, Orders, Sprawl};
 use crate::{Class, ITEMS, Item, N_ITEMS, Stock};
 
@@ -218,6 +219,20 @@ impl Brain for Planner {
         }
         if s.labs.is_empty() {
             Self::build_lab(s, me, &mut o);
+            return o;
+        }
+        // Stopped furnaces come before everything, and one pit per so much queue.
+        let (stopped, lying) = s.slag_backed_up();
+        if stopped > 0 && s.pits.is_empty() || lying > 25 * s.pits.len() && s.pits.len() < 8 {
+            let pl = &s.players[me];
+            let need = missing(&pl.inv, PIT_COST);
+            if need.iter().all(|n| *n == 0) {
+                if pl.craft.is_empty() {
+                    o.craft.push(Craft::Pit(s.pit_site()));
+                }
+            } else {
+                forage(s, me, &need, &mut o);
+            }
             return o;
         }
         if !s.research.has(AUTOMATION) {

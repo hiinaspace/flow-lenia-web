@@ -15,7 +15,9 @@ use crate::{
 
 pub mod colony;
 pub mod fixture;
+pub mod slag;
 pub use colony::{Craft, Killer, Orders, Player, Research, TECHS};
+pub use slag::Pit;
 
 pub const CELL: f32 = 0.5;
 const COAL_J: f64 = 4e6;
@@ -171,10 +173,13 @@ pub struct Params {
     /// holds one.
     pub cap: f32,
     /// What counts as a shortage. 0: any hungry taker. 1: takers beyond the items
-    /// already on their way. 2: and the existing makers must be busy.
+    /// already on their way. 2: and the existing makers must be busy. 3: any hungry
+    /// taker, while the makers are flat out.
     pub short_rule: u32,
     /// How busy a machine has to have been lately before it may bud.
     pub bud_util: f32,
+    /// Plates per slag, or 0 for smelting that leaves nothing behind.
+    pub slag_every: u32,
 }
 
 impl Params {
@@ -258,6 +263,7 @@ impl Default for Params {
             cap: 0.0,
             short_rule: 0,
             bud_util: 0.0,
+            slag_every: 0,
         }
     }
 }
@@ -292,6 +298,8 @@ pub struct Org {
     pub pos: [f32; 2],
     pub input: Stock,
     pub output: u32,
+    /// Slag waiting to leave. A furnace holding too much stops.
+    pub slag: u32,
     pub fuel: u32,
     pub energy: f64,
     pub progress: f64,
@@ -455,6 +463,7 @@ pub struct Sprawl {
     pub seeds: Vec<Seed>,
     pub tips: Vec<Tip>,
     pub labs: Vec<Lab>,
+    pub pits: Vec<Pit>,
     pub pollution: Field,
     pub tally: Tally,
     /// (tick, kind) for seeds the first lab lays, and how often a lost kind returns.
@@ -524,6 +533,7 @@ impl Sprawl {
             seeds: vec![],
             tips: vec![],
             labs: vec![],
+            pits: vec![],
             pollution: Field::new(size, 20.0),
             tally: Tally::default(),
             eggs: vec![],
@@ -646,6 +656,7 @@ impl Sprawl {
             add(&mut s, &o.body);
             add(&mut s, &o.larder);
             s[o.k().recipe.output.0 as usize] += o.output;
+            s[Item::Slag as usize] += o.slag;
             s[Item::Coal as usize] += o.fuel;
         }
         for k in &self.seeds {
@@ -656,6 +667,9 @@ impl Sprawl {
         }
         for l in &self.labs {
             s[Item::Red as usize] += l.bank;
+        }
+        for p in &self.pits {
+            s[Item::Slag as usize] += p.held;
         }
         for k in &self.killers {
             s[Item::Red as usize] += k.cargo;
@@ -685,6 +699,7 @@ impl Sprawl {
         self.step_players();
         self.step_orgs();
         self.step_labs();
+        self.step_pits();
         self.step_casting();
         self.step_seeds();
         self.step_tips();
@@ -716,6 +731,10 @@ impl Sprawl {
     fn solve_next(&mut self) {
         if !self.tick.is_multiple_of(6) {
             return;
+        }
+        // With no slag about, its maps cost nothing and don't take a turn.
+        if self.params.slag_every == 0 && self.solve_at % N_ITEMS == Item::Slag as usize {
+            self.solve_at = (self.solve_at + 1) % (2 * N_ITEMS);
         }
         let k = self.solve_at;
         self.solve_at = (k + 1) % (2 * N_ITEMS);
@@ -750,6 +769,11 @@ impl Sprawl {
                     if l.open {
                         foot(&mut sources, l.pos, l.size / 2.0);
                     }
+                }
+            }
+            if item == Item::Slag {
+                for p in &self.pits {
+                    foot(&mut sources, p.pos, p.radius());
                 }
             }
             for p in &self.players {
@@ -1145,6 +1169,11 @@ impl Sprawl {
                     o.last_fired = cut;
                     o.batches += 1;
                     let item = k.recipe.output.0;
+                    let every = self.params.slag_every;
+                    if every > 0 && k.class == Class::Furnace && o.batches.is_multiple_of(every) {
+                        o.slag += 1;
+                        self.tally.created[Item::Slag as usize] += 1;
+                    }
                     self.tally.created[item as usize] += k.recipe.output.1;
                     // A drill has no inputs to hoard, so it keeps every fourth ore
                     // while it's running clear.
@@ -1161,12 +1190,17 @@ impl Sprawl {
             }
             if !o.running {
                 let empty = o.patch.is_some_and(|p| self.patches[p].amount == 0);
+                // The batch that leaves slag takes one more ore.
+                let every = self.params.slag_every;
+                let extra = (every > 0
+                    && k.class == Class::Furnace
+                    && (o.batches + 1).is_multiple_of(every)) as u32;
                 let has = k
                     .recipe
                     .inputs
                     .iter()
-                    .all(|(it, n)| o.input[*it as usize] >= *n);
-                if o.output >= o.output_limit() {
+                    .all(|(it, n)| o.input[*it as usize] >= *n + extra);
+                if o.output >= o.output_limit() || o.slag >= slag::SLAG_HOLD {
                     o.status = Status::OutputFull;
                 } else if empty {
                     o.status = Status::Depleted;
@@ -1176,8 +1210,8 @@ impl Sprawl {
                     o.status = Status::NoFuel;
                 } else {
                     for (it, n) in k.recipe.inputs {
-                        o.input[*it as usize] -= *n;
-                        self.tally.consumed[*it as usize] += *n;
+                        o.input[*it as usize] -= *n + extra;
+                        self.tally.consumed[*it as usize] += *n + extra;
                     }
                     if let Some(p) = o.patch {
                         self.patches[p].amount -= 1;
@@ -1219,9 +1253,28 @@ impl Sprawl {
                 }
             }
 
-            // Life: clogged and starved clocks, and a bud from surplus.
+            // Slag leaves by the same mouth, whenever there's a pit to go to.
+            let o = &self.orgs[i];
+            if o.slag > 0 && o.spit == 0 && self.demand[Item::Slag as usize].live {
+                let f = Self::flow(&self.demand[Item::Slag as usize], self.w, self.h, pos);
+                let a = self.rng_angle();
+                let d = f.unwrap_or([a.cos(), a.sin()]);
+                let at = [
+                    pos[0] + d[0] * (k.size / 2.0 + 0.45),
+                    pos[1] + d[1] * (k.size / 2.0 + 0.45),
+                ];
+                if self.crowd_near(at) < 9 {
+                    self.spawn_mote(at, Item::Slag);
+                    let o = &mut self.orgs[i];
+                    o.slag -= 1;
+                    o.spit = MOUTH;
+                }
+            }
+
+            // Life: clogged and starved clocks, and a bud from surplus. Standing
+            // still for want of a pit isn't the machine's fault, so it doesn't count.
             let o = &mut self.orgs[i];
-            let bad_out = o.status == Status::OutputFull;
+            let bad_out = o.status == Status::OutputFull && o.slag < slag::SLAG_HOLD;
             let bad_in = matches!(
                 o.status,
                 Status::NoInput | Status::NoFuel | Status::Depleted
@@ -1555,6 +1608,7 @@ impl Sprawl {
             pos: s.p,
             input: [0; N_ITEMS],
             output: 0,
+            slag: 0,
             fuel: 0,
             // A seed lands with enough reserve to do some work first.
             energy: if k.watts > 0.0 { COAL_J } else { 0.0 },
@@ -1787,6 +1841,9 @@ impl Sprawl {
                 }
                 for _ in 0..o.fuel {
                     drop.push(Item::Coal);
+                }
+                for _ in 0..o.slag {
+                    drop.push(Item::Slag);
                 }
                 for it in drop {
                     let a = self.rng_angle();

@@ -56,6 +56,7 @@ pub fn item_colour(item: Item) -> C3 {
         Item::CopperPlate => hue(0.76, 0.16, 25.0),
         Item::Gear => hue(0.86, 0.17, 105.0),
         Item::Red => hue(0.58, 0.24, 15.0),
+        Item::Slag => hue(0.46, 0.07, 70.0),
     }
 }
 
