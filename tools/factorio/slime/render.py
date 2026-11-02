@@ -22,6 +22,7 @@ ap.add_argument("--until-minutes", type=float, default=None)
 ap.add_argument("--still", action="store_true", help="one frame at the end, for checking")
 ap.add_argument("--timeout", type=int, default=3000)
 ap.add_argument("--speed", type=float, default=16)
+ap.add_argument("--close", type=float, nargs=2, metavar=("FROM", "TO"), help="game minutes: stay on the busiest patch, zoomed in")
 args = ap.parse_args()
 run = os.path.abspath(args.run)
 factorio = os.environ.get("FACTORIO", os.path.expanduser("~/.cache/factorio-dev/factorio/bin/x64/factorio"))
@@ -64,6 +65,25 @@ for f in range(frames + 1):
     k = min(1, 8 * every / 3600 / max(1, end / 3600 / 10))
     cx, cy, zoom = cx + (tx - cx) * k, cy + (ty - cy) * k, min(zoom, zoom + (tz - zoom) * k)
     cam.append([round(cx, 1), round(cy, 1), round(zoom, 3)])
+start_frame = 0
+if args.close:
+    t0, t1 = int(args.close[0] * 3600), int(args.close[1] * 3600)
+    where = {}
+    heat = {}
+    for rec in ops:
+        for op in rec["ops"]:
+            if op[0] in ("b", "u", "i"):
+                where[op[1]] = (op[2], op[3])
+            if op[0] == "d" and t0 <= rec["tick"] <= t1 and op[1] in where:
+                x, y = where[op[1]]
+                cell = (int(x // 16), int(y // 9))
+                heat[cell] = heat.get(cell, 0) + 1
+    cell = max(heat, key=heat.get)
+    every = max(1, (t1 - t0) // frames)
+    start_frame = t0 // every
+    cam = [[cell[0] * 16 + 8, cell[1] * 9 + 4.5, 1.0]] * (frames + 1)
+    end = t1
+    print("close on", cell[0] * 16 + 8, cell[1] * 9 + 4.5, "with", heat[cell], "turns")
 if args.still:
     every = end
     cam = [[0, 0, 1], cam[-1]]
@@ -82,7 +102,7 @@ lines.append("},check={")
 for line in open(f"{run}/stats.jsonl"):
     lines.append("[%d]=true," % json.loads(line)["tick"])
 lines.append("},")
-lines.append("speed=%g,every=%d,cam=%s}" % (args.speed, every, json.dumps(json.dumps(cam, separators=(",", ":")))))
+lines.append("speed=%g,start=%d,every=%d,cam=%s}" % (args.speed, start_frame, every, json.dumps(json.dumps(cam, separators=(",", ":")))))
 open(f"{mods}/slime_colony/replay.lua", "w").write("\n".join(lines))
 open(f"{run}/render/config.ini", "w").write(f"[path]\nread-data=__PATH__executable__/../../data\nwrite-data={run}/render/data\n[other]\nautosave-interval=0\n")
 

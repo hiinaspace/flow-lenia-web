@@ -30,6 +30,27 @@ on ore, a splitter or filter inserter tapping a belt with the item, or a produce
 its tip. A starved machine whose supply is already working flat out side-loads a new hypha
 into its branch, which buds another producer. Machines use void energy, so there are no poles.
 
+Belts come from a shared pool (`--budget`, `--income`) that tear-downs refund, standing in for an
+engineer's inventory. When a tip is waiting and the pool is empty, a full branch nobody is short
+of tears back and spills its items. It regrows when its machine starves, reconnecting to its old
+outlet, and any belt built over the spill picks those items up.
+
+Items also move without new paths:
+
+- `--slosh`: a section of a full branch runs backwards for a few seconds, sometimes into a side
+  stub that later feeds back in.
+- `--turn`: a single belt turns to side-load a neighbour, usually a fold of its own path, which
+  makes a cycle. These last seconds, or occasionally half a minute.
+- `--cross`: inserters between neighbouring branches, turned around when the flow reverses, and
+  splitters across parallel branches of the same item.
+- `--sushi`: the chance those turns and inserters may join different items. Mixed-item inserters
+  remove themselves after a minute or when they clog the target; left running, they pour in
+  faster than a clog clears, which killed colonies. Splitters never mix for the same reason.
+
+Wrong items at a dead end get washed back by a slosh, and after two tries thrown onto the ground.
+All of this pauses until the first pack and whenever research stalls for 5 minutes, because chaos
+during bootstrap often killed a colony before it started.
+
 Three engine rules that shaped this:
 
 - A belt side-loading an underground entrance only passes one lane, and an inserter's items may

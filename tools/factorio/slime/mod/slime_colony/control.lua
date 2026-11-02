@@ -28,7 +28,6 @@ local function spill_contents(e)
     if h.valid_for_read then s.spill_item_stack{position = e.position, stack = {name = h.name, count = h.count}, allow_belts = false} end
     return
   end
-  if e.get_max_transport_line_index == nil then return end
   for i = 1, e.get_max_transport_line_index() do
     for _, c in pairs(e.get_transport_line(i).get_contents()) do
       s.spill_item_stack{position = e.position, stack = {name = c.name, count = c.count}, allow_belts = false}
@@ -97,7 +96,7 @@ end
 function apply.x(op)
   local e = storage.ents[op[2]]
   if not (e and e.valid) then return false end
-  spill_contents(e)
+  if e.type == "transport-belt" or e.type == "underground-belt" or e.type == "splitter" or e.type == "inserter" then spill_contents(e) end
   storage.machines[op[2]] = nil
   storage.ents[op[2]] = nil
   return e.destroy()
@@ -111,13 +110,30 @@ function apply.spit(op)
     for _, c in pairs(line.get_contents()) do
       if c.name ~= op[3] then
         line.remove_item{name = c.name, count = 1}
-        surf().spill_item_stack{position = e.position, stack = {name = c.name, count = 1}, allow_belts = false}
+        -- far enough that a stub rebuilt here doesn't pick it straight back up
+        local a = (game.tick * 2.399) % 6.283
+        surf().spill_item_stack{position = {e.position.x + 5 * math.cos(a), e.position.y + 5 * math.sin(a)}, stack = {name = c.name, count = 1}, allow_belts = false}
         storage.spat = (storage.spat or 0) + 1
         return true
       end
     end
   end
   return false
+end
+-- Turn a belt or inserter in place. Belts keep their items.
+function apply.d(op)
+  local e = storage.ents[op[2]]
+  if not (e and e.valid) then return false end
+  e.direction = op[3]
+  return true
+end
+-- One splitter across two neighbouring belts.
+function apply.sp2(op)
+  for _, id in pairs{op[3], op[4]} do
+    local e = storage.ents[id]
+    if e and e.valid then spill_contents(e); e.destroy() end
+  end
+  return place(op[2], {name = "splitter", position = {op[5], op[6]}, direction = op[7]}, {1, 1})
 end
 function apply.frames(op) storage.frames = op[2]; return true end
 
@@ -134,7 +150,8 @@ local function shoot()
   if not (fr and game.tick % fr.every == 0) then return end
   local p = game.connected_players[1]
   if not p then return end
-  local i = math.floor(game.tick / fr.every)
+  local i = math.floor(game.tick / fr.every) - fr.start
+  if i < 0 then return end
   local c = fr.cam[i + 1]
   if not c then
     if not storage.done then storage.done = true; helpers.write_file("done.txt", "1") end
@@ -184,7 +201,7 @@ script.on_event(defines.events.on_tick, function()
       helpers.write_file("check.txt", game.tick .. " " .. st.get_input_count(RED) .. " " .. st.get_output_count(RED) .. "\n", true)
     end
     if not storage.frames then
-      storage.frames = {every = replay.every, cam = helpers.json_to_table(replay.cam)}
+      storage.frames = {every = replay.every, start = replay.start, cam = helpers.json_to_table(replay.cam)}
       storage.need_spectator = true
       game.speed = replay.speed
     end
