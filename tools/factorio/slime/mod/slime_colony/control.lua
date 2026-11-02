@@ -2,7 +2,10 @@
 local replay_ok, replay = pcall(require, "replay")
 local RED = "automation-science-pack"
 
-local function surf() return game.surfaces[1] end
+local function surf() return storage.surf or game.surfaces[1] end
+local function pack() return storage.pack or RED end
+-- On a platform, packs count once they reach the hub, and the mod empties it.
+local function delivered(st) return storage.platform and (storage.delivered or 0) or st.get_output_count(pack()) end
 local status_name = {}
 for k, v in pairs(defines.entity_status) do status_name[v] = k end
 
@@ -50,6 +53,26 @@ function apply.setup(op)
   storage.research_on = true
   return true
 end
+-- A space platform parked in Nauvis orbit instead of the planet. Asteroid chunks drift past it.
+function apply.space(op)
+  local f = game.forces.player
+  f.research_all_technologies()
+  local p = f.create_space_platform{name = "slime", planet = "nauvis", starter_pack = "space-platform-starter-pack"}
+  p.apply_starter_pack()
+  p.paused = false
+  p.schedule = {current = 1, records = {{station = "nauvis", wait_conditions = {}}}}
+  storage.platform, storage.surf, storage.pack, storage.delivered = p, p.surface, "space-science-pack", 0
+  p.hub.get_inventory(defines.inventory.hub_main).clear()
+  return true
+end
+-- Floor under or away from these tiles. Whatever lies on a tile taken away falls into space.
+function apply.tile(op)
+  local t = {}
+  for i = 3, #op, 2 do t[#t + 1] = {name = op[2], position = {op[i], op[i + 1]}} end
+  surf().set_tiles(t)
+  return true
+end
+function apply.e(op) return place(op[2], {name = op[3], position = {op[4], op[5]}, direction = op[6]}, {0, 0}) end
 function apply.b(op) return place(op[2], {name = op[6] or "transport-belt", position = {op[3], op[4]}, direction = op[5]}, {0.5, 0.5}) end
 function apply.u(op) return place(op[2], {name = op[7] or "underground-belt", position = {op[3], op[4]}, direction = op[5], type = op[6]}, {0.5, 0.5}) end
 -- Circuit read of everything on this belt's whole line.
@@ -72,7 +95,7 @@ function apply.g(op)
   -- by default a drill writes its ore patch onto the wire, which would close its own gate
   if e.type == "mining-drill" then b.circuit_read_resources = false end
   b.circuit_enable_disable = true
-  b.circuit_condition = {first_signal = {type = "item", name = op[3]}, comparator = "<", constant = op[4]}
+  b.circuit_condition = {first_signal = {type = "item", name = op[3]}, comparator = op[5] or "<", constant = op[4]}
   return true
 end
 function apply.r0(op)
@@ -101,7 +124,7 @@ function apply.rot(op)
   return e and e.valid and e.rotate() or false
 end
 function apply.i(op)
-  local ok = place(op[2], {name = "slime-inserter", position = {op[3], op[4]}, direction = op[5]}, {0.5, 0.5})
+  local ok = place(op[2], {name = op[7] or "slime-inserter", position = {op[3], op[4]}, direction = op[5]}, {0.5, 0.5})
   if ok and op[6] then
     local e = storage.ents[op[2]]
     e.use_filters = true
@@ -114,7 +137,7 @@ function apply.m(op)
   local ok = place(op[2], {name = op[3], position = {op[4], op[5]}, direction = op[6]}, half)
   if ok then
     local e = storage.ents[op[2]]
-    if e.type == "mining-drill" then
+    if e.type == "mining-drill" or e.type == "asteroid-collector" then
       e.set_filter(1, op[7])
     elseif op[7] then
       e.set_recipe(op[7])
@@ -148,7 +171,7 @@ function apply.x(op)
   if e.type == "transport-belt" or e.type == "underground-belt" or e.type == "splitter" or e.type == "inserter" then
     spill_contents(e)
   else
-    for _, kind in pairs{defines.inventory.crafter_input, defines.inventory.crafter_output, defines.inventory.lab_input} do
+    for _, kind in pairs{defines.inventory.crafter_input, defines.inventory.crafter_output, defines.inventory.lab_input, defines.inventory.chest} do
       local inv = e.get_inventory(kind)
       if inv then
         for _, c in pairs(inv.get_contents()) do
@@ -258,7 +281,7 @@ script.on_event(defines.events.on_tick, function()
     -- Pack counts at the ticks the live run logged, to check the replay stayed in step.
     if replay.check[game.tick] then
       local st = game.forces.player.get_item_production_statistics(surf())
-      helpers.write_file("check.txt", game.tick .. " " .. st.get_input_count(RED) .. " " .. st.get_output_count(RED) .. "\n", true)
+      helpers.write_file("check.txt", game.tick .. " " .. st.get_input_count(pack()) .. " " .. delivered(st) .. "\n", true)
     end
     if not storage.frames then
       storage.frames = {every = replay.every, start = replay.start, cam = helpers.json_to_table(replay.cam)}
@@ -272,6 +295,10 @@ script.on_event(defines.events.on_tick, function()
     storage.queue = {}
   end
   if game.tick % 60 == 0 then next_research() end
+  if storage.platform and game.tick % 60 == 0 then
+    local inv = storage.platform.hub.get_inventory(defines.inventory.hub_main)
+    storage.delivered = storage.delivered + inv.remove{name = storage.pack, count = 100000}
+  end
   shoot()
 end)
 
@@ -282,6 +309,14 @@ function cmd.pause(a) game.tick_paused = a.v; out{tick = game.tick} end
 function cmd.speed(a) game.speed = a.v; out{ok = true} end
 function cmd.step(a) game.ticks_to_run = a.n; out{ok = true} end
 function cmd.results() out{tick = game.tick, applied = storage.applied, results = storage.results, ran = game.ticks_to_run} end
+function cmd.floor()
+  local t = {}
+  for _, tile in pairs(surf().find_tiles_filtered{name = "space-platform-foundation"}) do
+    t[#t + 1] = tile.position.x; t[#t + 1] = tile.position.y
+  end
+  local h = storage.platform.hub.bounding_box
+  out{floor = t, hub = {math.floor(h.left_top.x + 0.5), math.floor(h.left_top.y + 0.5), math.floor(h.right_bottom.x + 0.5), math.floor(h.right_bottom.y + 0.5)}}
+end
 function cmd.map(a)
   local s, r = surf(), a.r
   local water, ore = {}, {}
@@ -327,9 +362,9 @@ function cmd.read(a)
   local st = f.get_item_production_statistics(s)
   local researched = 0
   for _, t in pairs(f.technologies) do if t.researched then researched = researched + 1 end end
-  out{tick = game.tick, machines = ms, peek = peek, loops = loops, gates = gates, made = st.get_input_count(RED), used = st.get_output_count(RED),
+  out{tick = game.tick, machines = ms, peek = peek, loops = loops, gates = gates, made = st.get_input_count(pack()), used = delivered(st),
     research = f.current_research and f.current_research.name, progress = f.research_progress, researched = researched,
-    automation = f.technologies["automation"].researched, ground = s.count_entities_filtered{name = "item-on-ground"}, spat = storage.spat or 0}
+    automation = f.technologies["automation"].researched, hub = storage.platform and storage.platform.hub.get_inventory(defines.inventory.hub_main).get_item_count() or 0, ground = s.count_entities_filtered{name = "item-on-ground"}, spat = storage.spat or 0}
 end
 -- Does the game agree with the brain about every belt's existence and direction?
 function cmd.verify(a)
@@ -341,8 +376,15 @@ function cmd.verify(a)
       if #examples < 5 then examples[#examples + 1] = {b[1], e and e.valid and e.direction or -1, b[2]} end
     end
   end
-  out{bad = bad, examples = examples, checked = #a.belts}
+  -- an underground with no partner is a break in the loop that directions alone don't show
+  local unpaired = 0
+  for _, e in pairs(storage.ents) do
+    if e.valid and e.type == "underground-belt" and not e.underground_belt_neighbour then unpaired = unpaired + 1 end
+  end
+  out{bad = bad + unpaired, unpaired = unpaired, examples = examples, checked = #a.belts}
 end
+-- Debugging: run Lua inside the mod, where storage is the colony's own.
+function cmd.lua(a) assert(load(a.src))() end
 commands.add_command("colony", "", function(c)
   local a = helpers.json_to_table(c.parameter or "{}") or {}
   local ok, err = pcall(cmd[a.c], a)

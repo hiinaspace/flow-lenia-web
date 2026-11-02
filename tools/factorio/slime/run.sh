@@ -6,8 +6,10 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 RUN=$1; SEED=$2; OFF=${3:-0}
 mkdir -p "$RUN/mods" "$RUN/data"; RUN=$(cd "$RUN" && pwd)
 rm -rf "$RUN/mods/slime_colony" "$RUN/data/saves"; cp -r "$HERE/mod/slime_colony" "$RUN/mods/"
+# SPACE=1 turns on the Space Age expansion, for space.py
+SA=$([ -n "$SPACE" ] && echo true || echo false)
 cat > "$RUN/mods/mod-list.json" <<J
-{"mods":[{"name":"base","enabled":true},{"name":"slime_colony","enabled":true},{"name":"space-age","enabled":false},{"name":"quality","enabled":false},{"name":"elevated-rails","enabled":false}]}
+{"mods":[{"name":"base","enabled":true},{"name":"slime_colony","enabled":true},{"name":"space-age","enabled":$SA},{"name":"quality","enabled":$SA},{"name":"elevated-rails","enabled":$SA}]}
 J
 cat > "$RUN/config.ini" <<J
 [path]

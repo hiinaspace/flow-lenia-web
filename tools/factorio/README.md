@@ -84,3 +84,44 @@ First sweep (8 maps, 60 min, after fixing the bugs two reviewers found):
 - A tight belt budget lost on 7 of 8. Splitters never found a place to go.
 - Variants that change random choices diverge by about ±300 packs per map even when the change
   never fires, so smaller differences mean nothing at 8 maps.
+
+## Space platform
+
+`slime/space.py` grows the loop colony on a Space Age platform parked in Nauvis orbit, making
+space science with no void-powered buildings. It reuses `loops.py` (loops, bulges, gates, budding
+and death) and changes the ground and the chain:
+
+- **Floor.** There is none beyond the hub's starter square until the colony lays it: every tile
+  it builds on gets foundation, and a tile left empty for 30 s goes back to space, dropping
+  whatever lies on it.
+- **Food.** Collectors sit on the rim facing out, one chunk kind each, and seek open sky that no
+  collector of their kind already sweeps. Their gated output inserters put chunks on the loop.
+- **Chain.** Crushers make iron ore, carbon and ice, an electric furnace makes plates, and
+  assemblers make space science. Filtered inserters from the first loop, which rings the hub, feed
+  science into the hub. The mod empties it every second and counts what arrived.
+- **Power.** Solar panels and medium poles, real. A panel gives 60 kW here, so a crusher needs
+  about nine. Poles go wherever something built is out of reach.
+- **Excess.** A loop holding twice its quota of something gets a filtered inserter that throws
+  the surplus off the edge while the count stays high.
+
+    SPACE=1 slime/run.sh runs/factorio/slime/space/a 1 60
+    python3 -I slime/space.py runs/factorio/slime/space/a --port 27075 --minutes 60
+
+First runs (3 seeds, 60 min): 4,300-4,600 packs delivered each, first pack at about 4 min, and
+the game agreed with the model on every belt. Each colony ended with 27-31 collectors, 8
+assemblers (the cap), 3 crushers, 1 furnace, about 57 panels and 1,450-1,800 floor tiles. Output
+is capped by the assembler limit and four hub inserters, so it saturates much as the Nauvis loops
+did; late in each run plates ran short and ice piled up.
+
+Engine rules learned on the way:
+
+- The collector's back two rows need floor and the four rows in front of it must be open space,
+  so it always overhangs the rim.
+- Chunks aren't entities; `LuaSpacePlatform.find_asteroid_chunks_filtered` lists them. A parked
+  collector caught about 3 a minute, roughly 45% metallic, 35% carbonic and 20% oxide.
+- An underground pair doesn't connect across empty space, so hops only tunnel under floor.
+  `verify` also counts undergrounds without a partner, since directions alone miss that break.
+- Scripted entities ignore floor and surface conditions (a stone furnace goes down fine), and
+  scripted poles connect themselves. An inserter dropping over space destroys the item.
+- Console commands run in the scenario, not the mod; `/colony {"c":"lua","src":...}` runs Lua with
+  the colony's own storage.

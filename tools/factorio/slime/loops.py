@@ -50,9 +50,8 @@ def towards(a, b):
 
 
 class Machine:
-    def __init__(self, mid, name, corner, item):
+    def __init__(self, mid, name, corner, item, size):
         self.id, self.name, self.corner, self.item = mid, name, corner, item
-        size = SIZE[name]
         self.tiles = [(corner[0] + x, corner[1] + y) for x in range(size) for y in range(size)]
         self.inserters = []  # (tile, id)
         self.gated = None  # the entity id whose output the circuit gates
@@ -81,6 +80,11 @@ class Loop:
 
 
 class Colony:
+    # what this colony makes, and from what; space.py swaps these for its own chain
+    PACK, RECIPE, ORE_OF, ITEMS, SIZE = PACK, RECIPE, ORE_OF, ITEMS, SIZE
+    RAW = {"iron-ore", "copper-ore"}
+    LAB, DRILL = "slime-lab", "slime-drill"
+
     def __init__(self, rcon, rng, log, opts):
         self.r, self.rng, self.log, self.opts = rcon, rng, log, opts
         self.next_id = 1
@@ -533,7 +537,7 @@ class Colony:
 
     def add_chest(self, loop):
         """A one-stack chest beside the loop: fills when an item is plentiful, pays back when scarce."""
-        rich = [i for i in ITEMS if loop.counts.get(i, 0) > 0.8 * self.quota(loop, i)]
+        rich = [i for i in self.ITEMS if loop.counts.get(i, 0) > 0.8 * self.quota(loop, i)]
         if not rich:
             return False
         item = self.rng.choice(rich)
@@ -552,7 +556,7 @@ class Colony:
         iid, cid = self.new_id(), self.new_id()
         self.op("chest", cid, c1[0] + 0.5, c1[1] + 0.5)
         self.occ[c1] = {"kind": "chest", "id": cid}
-        self.op("i", iid, i1[0] + 0.5, i1[1] + 0.5, DIR[(-v[0], -v[1])], item)
+        self.op("i", iid, i1[0] + 0.5, i1[1] + 0.5, DIR[(-v[0], -v[1])], item, self.inserter(item))
         self.occ[i1] = {"kind": "inserter", "id": iid}
         self.attached[t] += 1
         self.chests.append({"id": iid, "item": item, "loop": loop, "tile": i1, "v": v, "filling": True})
@@ -579,13 +583,13 @@ class Colony:
         self.op("g", m.gated, item, self.quota(loop, item))
 
     def quota(self, loop, item):
-        return max(self.opts.quota_min, int(loop.length * 8 * self.opts.fill / len(ITEMS)))
+        return max(self.opts.quota_min, int(loop.length * 8 * self.opts.fill / len(self.ITEMS)))
 
     def bud(self, loop, item):
         """Build the maker of item against two neighbouring belts, or a lab when item is None."""
-        name = RECIPE[item][0] if item else "slime-lab"
-        size = SIZE[name]
-        field = self.field(ORE_OF.get(item, "iron-ore")) if item else {}
+        name = self.RECIPE[item][0] if item else self.LAB
+        size = self.SIZE[name]
+        field = self.field(self.ORE_OF.get(item, "iron-ore")) if item else {}
         tiles = self.loop_tiles(loop.start)
         spots = []
         for t in self.rng.sample(tiles, min(160, len(tiles))):
@@ -610,24 +614,23 @@ class Colony:
             return False
         _, t, u, v, box = min(spots, key=lambda s: s[0])
         corner = (min(q[0] for q in box), min(q[1] for q in box))
-        m = Machine(self.new_id(), name, corner, item)
-        self.op("m", m.id, name, corner[0] + size / 2, corner[1] + size / 2, N, item if name == "slime-assembler" else None)
+        m = Machine(self.new_id(), name, corner, item, size)
+        self.machine_op(m, v, along)
         for q in m.tiles:
             self.occ[q] = {"kind": "machine", "machine": m}
         m.loop, m.born = loop, self.tick
         i1, i2 = add(t, v), add(u, v)
         back = (-v[0], -v[1])
         in_id = self.new_id()
-        # a furnace picks its recipe from whatever ore arrives, so its inserter takes only the intended one
-        typed = RECIPE[item][1][0] if name == "slime-furnace" else None
-        self.op("i", in_id, i1[0] + 0.5, i1[1] + 0.5, DIR[back], typed)
+        typed = self.typed(name, item)
+        self.op("i", in_id, i1[0] + 0.5, i1[1] + 0.5, DIR[back], typed, self.inserter(typed))
         self.occ[i1] = {"kind": "inserter", "id": in_id}
         m.inserters.append((i1, in_id))
         m.touches.append(t)
         self.attached[t] += 1
         if item:
             out_id = self.new_id()
-            self.op("i", out_id, i2[0] + 0.5, i2[1] + 0.5, DIR[v], None)
+            self.op("i", out_id, i2[0] + 0.5, i2[1] + 0.5, DIR[v], None, self.inserter(None))
             self.occ[i2] = {"kind": "inserter", "id": out_id}
             m.inserters.append((i2, out_id))
             m.touches.append(u)
@@ -636,9 +639,20 @@ class Colony:
             self.wire_gate(m, item, loop)
         self.machines[m.id] = m
         self.counts[name] += 1
-        if name == "slime-lab":
+        if name == self.LAB:
             self.labs.append(m)
         return True
+
+    def machine_op(self, m, v, along):
+        size = self.SIZE[m.name]
+        self.op("m", m.id, m.name, m.corner[0] + size / 2, m.corner[1] + size / 2, N, m.item if m.name == "slime-assembler" else None)
+
+    def typed(self, name, item):
+        # a furnace picks its recipe from whatever ore arrives, so its inserter takes only the intended one
+        return self.RECIPE[item][1][0] if name == "slime-furnace" else None
+
+    def inserter(self, filt):
+        return "slime-inserter"
 
     def place_drill(self, loop, item):
         """A drill dropping straight on a belt tile, wherever the loop has reached enough ore."""
@@ -654,7 +668,7 @@ class Colony:
                 n = sum(1 for x in range(-2, 3) for y in range(-2, 3) if self.ore.get((c[0] + x, c[1] + y)) == item)
                 if n < 8:
                     continue
-                m = Machine(self.new_id(), "slime-drill", (c[0] - 1, c[1] - 1), item)
+                m = Machine(self.new_id(), "slime-drill", (c[0] - 1, c[1] - 1), item, 3)
                 self.op("m", m.id, "slime-drill", c[0] + 0.5, c[1] + 0.5, d, item)
                 for q in m.tiles:
                     self.occ[q] = {"kind": "machine", "machine": m}
@@ -696,9 +710,9 @@ class Colony:
         """Items this loop's machines are hungry for and the belt doesn't hold."""
         short = set()
         for m in self.machines.values():
-            if m.loop is not loop or m.name == "slime-drill" or m.share(STARVED) < 0.5 or self.tick - m.born < 600:
+            if m.loop is not loop or m.name == self.DRILL or m.share(STARVED) < 0.5 or self.tick - m.born < 600:
                 continue
-            wanted = [PACK] if m.name == "slime-lab" else RECIPE[m.item][1]
+            wanted = [self.PACK] if m.name == self.LAB else self.RECIPE[m.item][1]
             for item in wanted:
                 # on a long loop a few items in transit don't mean the machine will see one soon
                 if loop.counts.get(item, 0) < max(3, loop.length / 40):
@@ -712,7 +726,7 @@ class Colony:
             short = self.needs(loop)
             for item in sorted(short):
                 makers = self.makers(item, loop)
-                if item.endswith("-ore"):
+                if item in self.RAW:
                     if makers and not self.ready(("ore", id(loop), item), 1800):
                         continue
                     if self.place_drill(loop, item):
@@ -723,9 +737,7 @@ class Colony:
                 busy = sum(m.share({"working"}) for m in makers) / max(1, len(makers))
                 if (not makers or busy > 0.7) and self.ready(("bud", id(loop), item), 2700 if makers else 120):
                     self.bud(loop, item)
-            if self.tick > self.next_lab_at() and self.labs and all(m.share({"working"}) > 0.7 for m in self.labs):
-                if len(self.labs) < 12 and self.ready("lab", 7200):
-                    self.bud(loop, None)
+            self.grow_labs(loop)
             if self.room_wanted > 0 and self.stock > 12:
                 self.room_wanted -= 1
                 self.make_room(loop)
@@ -743,6 +755,11 @@ class Colony:
             if self.opts.pinch > 0 and loop.length > self.opts.pinch and len(self.loops) < 4 and self.ready(("pinch", id(loop)), 7200):
                 self.pinch(loop)
                 break  # the list of loops changed
+
+    def grow_labs(self, loop):
+        if self.tick > self.next_lab_at() and self.labs and all(m.share({"working"}) > 0.7 for m in self.labs):
+            if len(self.labs) < 12 and self.ready("lab", 7200):
+                self.bud(loop, None)
 
     def next_lab_at(self):
         return len(self.labs) * 9000
@@ -791,6 +808,15 @@ class Colony:
         return nxt, prv
 
     # ---- loop
+    def begin(self):
+        self.op("setup", self.opts.radius + 32)
+        self.flush_and_step(2)
+        self.load_map()
+        home = self.choose_home()
+        print("home", home, "ore tiles", len(self.ore), flush=True)
+        self.tick = self.r.call(c="results")["tick"]
+        self.start_loop(home)
+
     def load_map(self):
         data = self.r.call(c="map", r=self.opts.radius)
         w = data.get("water") or []
@@ -870,7 +896,7 @@ class Colony:
     def reap(self):
         """Machines whose output gate has been shut for most of a minute die, unless they're the last maker on their loop."""
         for m in list(self.machines.values()):
-            if self.tick - m.born < 14400 or m.name == "slime-lab" or len(m.history) < m.history.maxlen:
+            if self.tick - m.born < 14400 or m.name == self.LAB or len(m.history) < m.history.maxlen:
                 continue
             shut = sum(m.gate_history) / max(1, len(m.gate_history))
             overbuilt = len(m.gate_history) == m.gate_history.maxlen and shut > 0.9 and len(self.makers(m.item, m.loop)) > 1
@@ -919,7 +945,7 @@ class Colony:
                 "items": {str(lp.reader): lp.counts for lp in self.loops}, "counts": dict(self.counts)}
 
 
-def main():
+def parser():
     ap = argparse.ArgumentParser()
     ap.add_argument("run")
     ap.add_argument("--seed", type=int, default=1)
@@ -944,21 +970,18 @@ def main():
     ap.add_argument("--chest", type=float, default=0, help="how often one-stack buffer chests get added")
     ap.add_argument("--calm", type=int, default=0, help="no writhing before the first pack or during stalls")
     ap.add_argument("--die", type=int, default=1, help="idle machines die")
-    args = ap.parse_args()
+    return ap
+
+
+def run(cls, args):
     rng = random.Random(args.seed)
     r = Rcon(args.port, "p")
     log = open(os.path.join(args.run, "ops.jsonl"), "w")
     stats = open(os.path.join(args.run, "stats.jsonl"), "w")
-    c = Colony(r, rng, log, args)
+    c = cls(r, rng, log, args)
     r.call(c="pause", v=True)
     r.call(c="speed", v=1000)
-    c.op("setup", args.radius + 32)
-    c.flush_and_step(2)
-    c.load_map()
-    home = c.choose_home()
-    print("home", home, "ore tiles", len(c.ore), flush=True)
-    c.tick = r.call(c="results")["tick"]
-    c.start_loop(home)
+    c.begin()
     end = args.minutes * 3600
     tick, next_print = 0, 0
     while tick < end:
@@ -989,4 +1012,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run(Colony, parser().parse_args())
