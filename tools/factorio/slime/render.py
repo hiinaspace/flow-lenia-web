@@ -29,8 +29,21 @@ factorio = os.environ.get("FACTORIO", os.path.expanduser("~/.cache/factorio-dev/
 
 ops = [json.loads(line) for line in open(f"{run}/ops.jsonl")]
 last_tick = ops[-1]["tick"]
-for line in open(f"{run}/stats.jsonl"):
-    last_tick = max(last_tick, json.loads(line)["tick"])
+
+
+def stats_lines(path):
+    """Stats records, skipping a final line torn by older runs."""
+    out = []
+    for line in open(path):
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+for rec in stats_lines(f"{run}/stats.jsonl"):
+    last_tick = max(last_tick, rec["tick"])
 end = int(args.until_minutes * 3600) if args.until_minutes else last_tick
 
 # Camera: the box of everything built so far, eased, never zooming back in.
@@ -98,8 +111,8 @@ for rec in ops:
     if rec["tick"] <= end:
         lines.append("[%d]=%s," % (rec["tick"], json.dumps(json.dumps(rec["ops"], separators=(",", ":")))))
 lines.append("},check={")
-for line in open(f"{run}/stats.jsonl"):
-    lines.append("[%d]=true," % json.loads(line)["tick"])
+for rec in stats_lines(f"{run}/stats.jsonl"):
+    lines.append("[%d]=true," % rec["tick"])
 lines.append("},")
 lines.append("speed=%g,start=%d,every=%d,cam=%s}" % (args.speed, start_frame, every, json.dumps(json.dumps(cam, separators=(",", ":")))))
 open(f"{mods}/slime_colony/replay.lua", "w").write("\n".join(lines))
@@ -124,7 +137,7 @@ finally:
     proc.terminate()
     proc.wait()
 pics = sorted(os.listdir(f"{output}/frames"))
-live = {d["tick"]: (d["made"], d["used"]) for d in map(json.loads, open(f"{run}/stats.jsonl"))}
+live = {d["tick"]: (d["made"], d["used"]) for d in stats_lines(f"{run}/stats.jsonl")}
 same = 0
 for line in open(f"{output}/check.txt"):
     tick, made, used = map(int, line.split())

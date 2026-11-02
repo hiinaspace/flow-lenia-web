@@ -58,3 +58,29 @@ Three engine rules that shaped this:
   every entrance.
 - Drills mine everything in reach, and coal under iron jams an ore branch, so drills filter.
 - The server overwrites its save on exit, so replays load `start.zip`, not `map.zip`.
+
+## Loop colony
+
+`slime/loops.py` replaces the tree of paths with closed belt loops. Every belt is always on a
+cycle, so nothing dead-ends and a wrong item rides past until something takes it. A loop grows
+by rerouting one edge a->b into a bulge a->a'->b'->b and shrinks by undoing one; a bulge can
+tunnel under obstacles with undergrounds. Inserters take only what their machine needs. Output
+inserters and drills are wired by script to one belt reading the whole loop, and run only while
+the loop holds less than its quota of their item, so the back-pressure is in the engine.
+
+    python3 -I slime/sweep.py runs/factorio/slime/sweepN/runs --seeds 1-8 --minutes 60
+    python3 -I slime/summary.py runs/factorio/slime/sweepN/runs
+
+`sweep.py` lists the variants; each is one flag on `loops.py` against the defaults. A run ends
+by checking every belt's existence and direction against the game.
+
+First sweep (8 maps, 60 min, after fixing the bugs two reviewers found):
+
+- All loop variants kept all 8 colonies producing; median 530-830 packs against 308 for the
+  hypha brain, which lost to base on all 8 maps.
+- Upgrading a crowded loop to fast belts beat base on all 8 maps (median +192 packs).
+- Splitting a long loop into loops joined by timed valves gained 350-700 packs on the 3 maps
+  where it happened, and never triggered on the others.
+- A tight belt budget lost on 7 of 8. Splitters never found a place to go.
+- Variants that change random choices diverge by about ±300 packs per map even when the change
+  never fires, so smaller differences mean nothing at 8 maps.
