@@ -46,11 +46,56 @@ function apply.setup(op)
   for _, t in pairs{"steam-power", "electronics", "automation-science-pack", "logistics"} do
     if f.technologies[t] then f.technologies[t].researched = true end
   end
+  for _, t in pairs{"logistics-2"} do if f.technologies[t] then f.technologies[t].researched = true end end
   storage.research_on = true
   return true
 end
-function apply.b(op) return place(op[2], {name = "transport-belt", position = {op[3], op[4]}, direction = op[5]}, {0.5, 0.5}) end
-function apply.u(op) return place(op[2], {name = "underground-belt", position = {op[3], op[4]}, direction = op[5], type = op[6]}, {0.5, 0.5}) end
+function apply.b(op) return place(op[2], {name = op[6] or "transport-belt", position = {op[3], op[4]}, direction = op[5]}, {0.5, 0.5}) end
+function apply.u(op) return place(op[2], {name = op[7] or "underground-belt", position = {op[3], op[4]}, direction = op[5], type = op[6]}, {0.5, 0.5}) end
+-- Circuit read of everything on this belt's whole line.
+function apply.r(op)
+  local b = storage.ents[op[2]].get_or_create_control_behavior()
+  b.read_contents = true
+  b.read_contents_mode = defines.control_behavior.transport_belt.content_read_mode.entire_belt_hold
+  return true
+end
+-- Script wires aren't drawn and need no poles.
+function apply.w(op)
+  local a = storage.ents[op[2]].get_wire_connector(defines.wire_connector_id.circuit_green, true)
+  local c = storage.ents[op[3]].get_wire_connector(defines.wire_connector_id.circuit_green, true)
+  return a.connect_to(c, false, defines.wire_origin.script)
+end
+function apply.g(op)
+  local e = storage.ents[op[2]]
+  if not (e and e.valid) then return false end
+  local b = e.get_or_create_control_behavior()
+  -- by default a drill writes its ore patch onto the wire, which would close its own gate
+  if e.type == "mining-drill" then b.circuit_read_resources = false end
+  b.circuit_enable_disable = true
+  b.circuit_condition = {first_signal = {type = "item", name = op[3]}, comparator = "<", constant = op[4]}
+  return true
+end
+function apply.uw(op)
+  local e = storage.ents[op[2]]
+  if not (e and e.valid) then return false end
+  e.get_wire_connector(defines.wire_connector_id.circuit_green, true).disconnect_all(defines.wire_origin.script)
+  return true
+end
+function apply.chest(op) return place(op[2], {name = "slime-chest", position = {op[3], op[4]}}, {0.5, 0.5}) end
+-- Same place and direction, one belt tier up. Fast replace keeps the items.
+function apply.tier(op)
+  local e = storage.ents[op[2]]
+  if not (e and e.valid) then return false end
+  local spec = {name = op[3], position = e.position, direction = e.direction, force = "player", fast_replace = true, spill = false}
+  if e.type == "underground-belt" then spec.type = e.belt_to_ground_type end
+  local n = surf().create_entity(spec)
+  if n then storage.ents[op[2]] = n end
+  return n ~= nil
+end
+function apply.rot(op)
+  local e = storage.ents[op[2]]
+  return e and e.valid and e.rotate() or false
+end
 function apply.i(op)
   local ok = place(op[2], {name = "slime-inserter", position = {op[3], op[4]}, direction = op[5]}, {0.5, 0.5})
   if ok and op[6] then
@@ -96,7 +141,18 @@ end
 function apply.x(op)
   local e = storage.ents[op[2]]
   if not (e and e.valid) then return false end
-  if e.type == "transport-belt" or e.type == "underground-belt" or e.type == "splitter" or e.type == "inserter" then spill_contents(e) end
+  if e.type == "transport-belt" or e.type == "underground-belt" or e.type == "splitter" or e.type == "inserter" then
+    spill_contents(e)
+  else
+    for _, kind in pairs{defines.inventory.crafter_input, defines.inventory.crafter_output, defines.inventory.lab_input} do
+      local inv = e.get_inventory(kind)
+      if inv then
+        for _, c in pairs(inv.get_contents()) do
+          surf().spill_item_stack{position = e.position, stack = {name = c.name, count = c.count}, allow_belts = false}
+        end
+      end
+    end
+  end
   storage.machines[op[2]] = nil
   storage.ents[op[2]] = nil
   return e.destroy()
@@ -250,10 +306,19 @@ function cmd.read(a)
     end
     peek[#peek + 1] = {id, c}
   end
+  local loops = {}
+  for _, id in ipairs(a.readers or {}) do
+    local e = storage.ents[id]
+    local c = {}
+    if e and e.valid then
+      for _, sig in pairs(e.get_signals(defines.wire_connector_id.circuit_green) or {}) do c[sig.signal.name] = sig.count end
+    end
+    loops[tostring(id)] = c
+  end
   local st = f.get_item_production_statistics(s)
   local researched = 0
   for _, t in pairs(f.technologies) do if t.researched then researched = researched + 1 end end
-  out{tick = game.tick, machines = ms, peek = peek, made = st.get_input_count(RED), used = st.get_output_count(RED),
+  out{tick = game.tick, machines = ms, peek = peek, loops = loops, made = st.get_input_count(RED), used = st.get_output_count(RED),
     research = f.current_research and f.current_research.name, progress = f.research_progress, researched = researched,
     automation = f.technologies["automation"].researched, ground = s.count_entities_filtered{name = "item-on-ground"}, spat = storage.spat or 0}
 end

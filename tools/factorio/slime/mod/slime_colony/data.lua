@@ -16,4 +16,11 @@ drill.filter_count = 1
 local lab = voided("lab", "lab", "slime-lab")
 local inserter = voided("inserter", "inserter", "slime-inserter")
 inserter.filter_count = 1
-data:extend{assembler, furnace, drill, lab, inserter}
+-- One stack only, so a chest can't swallow the colony's whole flow.
+local chest = table.deepcopy(data.raw.container["wooden-chest"])
+chest.name = "slime-chest"
+chest.inventory_size = 1
+chest.next_upgrade = nil
+chest.fast_replaceable_group = nil
+chest.placeable_by = {item = "wooden-chest", count = 1}
+data:extend{assembler, furnace, drill, lab, inserter, chest}

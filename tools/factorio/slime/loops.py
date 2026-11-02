@@ -1,0 +1,912 @@
+#!/usr/bin/env python3
+"""Grow a red-science colony out of closed belt loops.
+
+Every belt is always on a cycle, so nothing dead-ends and a wrong item just rides past. A loop
+grows by rerouting one edge a->b into a bulge a->a'->b'->b, and shrinks by undoing one. Inserters
+take only what their machine wants; outputs and drills are gated in the engine by a circuit read
+of the whole loop. The brain only decides where to bulge and what to build.
+
+    loops.py <run dir> [--seed N] [--minutes M] [--port P] [flags]
+"""
+import argparse
+import collections
+import json
+import math
+import os
+import random
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from rcon import Rcon
+
+N, E, S, W = 0, 4, 8, 12
+VEC = {N: (0, -1), E: (1, 0), S: (0, 1), W: (-1, 0)}
+DIR = {v: k for k, v in VEC.items()}
+CYCLE = 30
+PACK = "automation-science-pack"
+RECIPE = {
+    PACK: ("slime-assembler", ["copper-plate", "iron-gear-wheel"]),
+    "iron-gear-wheel": ("slime-assembler", ["iron-plate"]),
+    "iron-plate": ("slime-furnace", ["iron-ore"]),
+    "copper-plate": ("slime-furnace", ["copper-ore"]),
+}
+ORE_OF = {PACK: "copper-ore", "iron-gear-wheel": "iron-ore", "iron-plate": "iron-ore", "copper-plate": "copper-ore",
+          "iron-ore": "iron-ore", "copper-ore": "copper-ore"}
+ITEMS = ["iron-ore", "copper-ore", "iron-plate", "copper-plate", "iron-gear-wheel", PACK]
+SIZE = {"slime-assembler": 3, "slime-furnace": 2, "slime-drill": 3, "slime-lab": 3}
+STARVED = {"no_ingredients", "item_ingredient_shortage", "missing_science_packs", "no_research_in_progress"}
+BLOCKED = {"full_output", "waiting_for_space_in_destination", "disabled_by_control_behavior", "waiting_for_source_items"}
+TIERS = [("transport-belt", "underground-belt", 4), ("fast-transport-belt", "fast-underground-belt", 6)]
+
+
+def add(a, b, k=1):
+    return (a[0] + b[0] * k, a[1] + b[1] * k)
+
+
+def towards(a, b):
+    """Direction from a to b when they lie on one line, however far apart."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    return DIR[((dx > 0) - (dx < 0), (dy > 0) - (dy < 0))]
+
+
+class Machine:
+    def __init__(self, mid, name, corner, item):
+        self.id, self.name, self.corner, self.item = mid, name, corner, item
+        size = SIZE[name]
+        self.tiles = [(corner[0] + x, corner[1] + y) for x in range(size) for y in range(size)]
+        self.inserters = []  # (tile, id)
+        self.gated = None  # the entity id whose output the circuit gates
+        self.touches = []  # loop tiles this machine depends on
+        self.history = collections.deque(maxlen=60)
+        self.born = 0
+        self.loop = None
+
+    def share(self, states):
+        return sum(1 for s in self.history if s in states) / max(1, len(self.history))
+
+
+class Loop:
+    def __init__(self, reader, start):
+        self.reader, self.start = reader, start  # reader: belt id with the circuit read
+        self.counts = {}
+        self.tier = 0
+        self.length = 0
+        self.phase = None
+        self.gate_at = 0
+        self.valve = None
+        self.seeking = {}
+
+
+class Colony:
+    def __init__(self, rcon, rng, log, opts):
+        self.r, self.rng, self.log, self.opts = rcon, rng, log, opts
+        self.next_id = 1
+        self.pending = []
+        self.occ = {}
+        self.water = set()
+        self.ore = {}
+        self.nxt, self.prv = {}, {}
+        self.attached = collections.Counter()
+        self.machines = {}
+        self.loops = []
+        self.labs = []
+        self.fields, self.fields_at = {}, {}
+        self.tick = 0
+        self.stock = opts.budget
+        self.counts = collections.Counter()
+        self.cooldown = {}
+        self.home = (0, 0)
+        self.room_wanted = 0
+        self.last_used, self.last_used_at = 0, 0
+        self.valves, self.chests = [], []
+
+    def new_id(self):
+        self.next_id += 1
+        return self.next_id
+
+    def op(self, *args):
+        self.pending.append(list(args))
+
+    # ---- queries
+    def free(self, t):
+        r = self.opts.radius
+        return abs(t[0]) < r and abs(t[1]) < r and t not in self.occ and t not in self.water
+
+    def plain(self, t):
+        c = self.occ.get(t)
+        return c and c["kind"] == "belt"
+
+    def loop_tiles(self, start):
+        out, t = [], start
+        while True:
+            out.append(t)
+            t = self.nxt[t]
+            if t == start:
+                return out
+
+    def field(self, item):
+        """Distance to free ore. Belts don't block it, since undergrounds and bulges get past them."""
+        if item in self.fields and self.tick - self.fields_at[item] < 600:
+            return self.fields[item]
+        seeds = [t for t, o in self.ore.items() if o == item and t not in self.occ]
+        dist = {t: 0 for t in seeds}
+        queue = collections.deque(seeds)
+        r = self.opts.radius
+        while queue:
+            t = queue.popleft()
+            d = dist[t] + 1
+            for v in VEC.values():
+                q = add(t, v)
+                if q in dist or q in self.water or abs(q[0]) >= r or abs(q[1]) >= r:
+                    continue
+                dist[q] = d
+                queue.append(q)
+        self.fields[item], self.fields_at[item] = dist, self.tick
+        return dist
+
+    # ---- building belts
+    def put_belt(self, t, flow, loop):
+        bid = self.new_id()
+        self.op("b", bid, t[0] + 0.5, t[1] + 0.5, flow, TIERS[loop.tier][0])
+        self.occ[t] = {"kind": "belt", "id": bid, "loop": loop, "dir": flow}
+        self.stock -= 1
+        return bid
+
+    def put_under(self, t, flow, kind, loop):
+        uid = self.new_id()
+        self.op("u", uid, t[0] + 0.5, t[1] + 0.5, flow, kind, TIERS[loop.tier][1])
+        self.occ[t] = {"kind": "under", "id": uid, "loop": loop, "dir": flow, "axis": VEC[flow][0] != 0}
+        self.stock -= 1
+        return uid
+
+    def turn(self, t, flow):
+        c = self.occ[t]
+        if c["dir"] != flow:
+            c["dir"] = flow
+            self.op("d", c["id"], flow)
+
+    def link(self, path):
+        for a, b in zip(path, path[1:]):
+            self.nxt[a], self.prv[b] = b, a
+
+    def start_loop(self, home):
+        x, y = home
+        w, h = 10, 6
+        ring = [(x + i, y) for i in range(w)] + [(x + w - 1, y + j) for j in range(1, h)]
+        ring += [(x + i, y + h - 1) for i in range(w - 2, -1, -1)] + [(x, y + j) for j in range(h - 2, 0, -1)]
+        reader = None
+        loop = Loop(None, ring[0])
+        for i, t in enumerate(ring):
+            nxt = ring[(i + 1) % len(ring)]
+            bid = self.put_belt(t, DIR[(nxt[0] - t[0], nxt[1] - t[1])], loop)
+            reader = reader or bid
+        self.link(ring + ring[:1])
+        loop.reader = reader
+        loop.length = len(ring)
+        self.op("r", reader)
+        self.attached[ring[0]] += 1  # the reader stays put
+        self.loops.append(loop)
+        return loop
+
+    def bulge(self, a, n):
+        """a->b becomes a->a'->b'->b. No item ever hits an end, because the loop stays closed."""
+        b = self.nxt[a]
+        if not (self.plain(a) and self.plain(b)):
+            return False
+        flow = (b[0] - a[0], b[1] - a[1])
+        if flow not in DIR or flow[0] * n[0] + flow[1] * n[1] != 0:
+            return False
+        a1, b1 = add(a, n), add(b, n)
+        if not (self.free(a1) and self.free(b1)):
+            return False
+        loop = self.occ[a]["loop"]
+        self.turn(a, DIR[n])
+        self.put_belt(a1, DIR[flow], loop)
+        self.put_belt(b1, DIR[(-n[0], -n[1])], loop)
+        self.link([a, a1, b1, b])
+        loop.length += 2
+        self.counts["bulge"] += 1
+        return True
+
+    def under_clear(self, t, v, reach):
+        """No other underground on this line close enough to steal the pairing."""
+        axis = v[0] != 0
+        for k in range(-reach - 1, reach + 2):
+            c = self.occ.get(add(t, v, k))
+            if c and c["kind"] == "under" and c["axis"] == axis:
+                return False
+        return True
+
+    def hop(self, a, n, gap):
+        """A bulge that tunnels: both tracks go under whatever lies within the gap."""
+        b = self.nxt[a]
+        if not (self.plain(a) and self.plain(b)):
+            return False
+        flow = (b[0] - a[0], b[1] - a[1])
+        if flow not in DIR or flow[0] * n[0] + flow[1] * n[1] != 0:
+            return False
+        ai, ao, a2 = add(a, n), add(a, n, gap + 2), add(a, n, gap + 3)
+        bo, bi, b2 = add(b, n), add(b, n, gap + 2), add(b, n, gap + 3)
+        if not all(self.free(t) for t in (ai, ao, a2, bo, bi, b2)):
+            return False
+        loop = self.occ[a]["loop"]
+        if not (self.under_clear(ai, n, gap + 2) and self.under_clear(bo, n, gap + 2)):
+            return False
+        back = (-n[0], -n[1])
+        self.turn(a, DIR[n])
+        self.put_under(ai, DIR[n], "input", loop)
+        self.put_under(ao, DIR[n], "output", loop)
+        self.put_belt(a2, DIR[flow], loop)
+        self.put_belt(b2, DIR[back], loop)
+        self.put_under(bi, DIR[back], "input", loop)
+        self.put_under(bo, DIR[back], "output", loop)
+        self.link([a, ai, ao, a2, b2, bi, bo, b])
+        loop.length += 6
+        self.counts["hop"] += 1
+        return True
+
+    def unbulge(self, a):
+        """Undo a bulge starting at a. Whatever is on the two removed belts spills."""
+        a1 = self.nxt[a]
+        b1 = self.nxt[a1]
+        b = self.nxt[b1]
+        if not (self.plain(a) and self.plain(a1) and self.plain(b1) and self.plain(b)):
+            return False
+        if self.attached[a1] or self.attached[b1]:
+            return False
+        if abs(a[0] - b[0]) + abs(a[1] - b[1]) != 1:
+            return False
+        loop = self.occ[a]["loop"]
+        if loop.length < 12:
+            return False
+        self.turn(a, towards(a, b))
+        for t in (a1, b1):
+            c = self.occ.pop(t)
+            self.op("x", c["id"])
+            del self.nxt[t], self.prv[t]
+            self.stock += 1
+        self.link([a, b])
+        loop.length -= 2
+        self.counts["unbulge"] += 1
+        return True
+
+    def tunnel_run(self, loop):
+        """Replace a straight, unused stretch with an underground, freeing the tiles between."""
+        reach = TIERS[loop.tier][2]
+        tiles = self.loop_tiles(loop.start)
+        for _ in range(30):
+            i = self.rng.randrange(len(tiles))
+            run = [tiles[(i + k) % len(tiles)] for k in range(reach + 3)]
+            flows = {self.occ[t]["dir"] if self.plain(t) else None for t in run}
+            if len(flows) != 1 or None in flows or any(self.attached[t] for t in run):
+                continue
+            flow = flows.pop()
+            v = VEC[flow]
+            if any(add(run[k], v) != run[k + 1] for k in range(len(run) - 1)):
+                continue
+            if not self.under_clear(run[1], v, reach + 2):
+                continue
+            n = self.rng.randint(3, reach + 1)  # belts swallowed, entrance and exit included
+            ent, ext = run[1], run[n]
+            for t in run[1:n + 1]:
+                c = self.occ.pop(t)
+                self.op("x", c["id"])
+                del self.nxt[t], self.prv[t]
+                self.stock += 1
+            self.put_under(ent, flow, "input", loop)
+            self.put_under(ext, flow, "output", loop)
+            self.link([run[0], ent, ext, run[n + 1]])
+            loop.length -= n - 2
+            if loop.start in run[1:n + 1]:
+                loop.start = run[0]
+            self.counts["tunnel"] += 1
+            return True
+        return False
+
+    # ---- where to bulge
+    def align_bonus(self, a1, flow):
+        """Lining up with a neighbouring belt running the same way: a bus starting to form."""
+        bonus = 0
+        for v in VEC.values():
+            c = self.occ.get(add(a1, v))
+            if c and c.get("dir") == DIR.get(flow):
+                bonus += 1
+        return bonus
+
+    def seek(self, loop, item):
+        """Push the loop's nearest edge towards ore."""
+        if self.stock < 8:
+            self.counts["seek_waiting"] += 1
+            self.shed(loop)
+            return False
+        field = self.field(item)
+        tiles = self.loop_tiles(loop.start)
+        if len(tiles) > 400:
+            tiles = self.rng.sample(tiles, 400)
+        if loop.phase is None:
+            loop.phase = [self.rng.uniform(0, 6.28) for _ in range(3)]
+        p = loop.phase
+        best = None
+        for a in tiles:
+            b = self.nxt[a]
+            if not (self.plain(a) and self.plain(b)):
+                continue
+            flow = (b[0] - a[0], b[1] - a[1])
+            if flow not in DIR:
+                continue
+            for n in ((-flow[1], flow[0]), (flow[1], -flow[0])):
+                a1, b1 = add(a, n), add(b, n)
+                base = field.get(a1, 1e6) + field.get(b1, 1e6)
+                if self.free(a1) and self.free(b1):
+                    wob = 6 * math.sin(a1[0] / 11 + p[0]) * math.cos(a1[1] / 9 + p[1]) + 3 * math.sin((a1[0] + a1[1]) / 5 + p[2])
+                    score = base + wob + self.rng.gauss(0, self.opts.noise) - self.opts.align * self.align_bonus(a1, flow)
+                    if best is None or score < best[0]:
+                        best = (score, a, n, 0)
+                elif self.opts.hop:
+                    gap = self.rng.randint(1, TIERS[loop.tier][2])
+                    far = add(a, n, gap + 3)
+                    score = field.get(far, 1e6) * 2 + 8 + self.rng.gauss(0, self.opts.noise)
+                    if best is None or score < best[0]:
+                        best = (score, a, n, gap)
+        if not best:
+            return False
+        _, a, n, gap = best
+        return self.hop(a, n, gap) if gap else self.bulge(a, n)
+
+    def writhe(self, loop):
+        """With nothing urgent the loop keeps moving a little, like a live thing, always closed."""
+        tiles = self.loop_tiles(loop.start)
+        a = self.rng.choice(tiles)
+        if self.rng.random() < 0.5 and self.stock > 40:
+            b = self.nxt[a]
+            flow = (b[0] - a[0], b[1] - a[1])
+            if flow in DIR:
+                n = self.rng.choice(((-flow[1], flow[0]), (flow[1], -flow[0])))
+                self.bulge(a, n)
+        else:
+            self.unbulge(a)
+
+    def shed(self, loop):
+        """Short of belts: take back bulges nothing depends on."""
+        tiles = self.loop_tiles(loop.start)
+        self.rng.shuffle(tiles)
+        for a in tiles[:60]:
+            if self.unbulge(a):
+                return True
+        return False
+
+    # ---- many loops
+    def pinch(self, loop):
+        """Where a loop runs back alongside itself, turn two belts so it becomes two closed loops."""
+        tiles = self.loop_tiles(loop.start)
+        index = {t: i for i, t in enumerate(tiles)}
+        for p in self.rng.sample(tiles, min(200, len(tiles))):
+            np_ = self.nxt[p]
+            for q in (add(np_, v) for v in VEC.values()):
+                if q not in index or q == p or q == self.nxt[np_]:
+                    continue
+                nq = self.nxt[q]
+                if not (self.plain(p) and self.plain(q) and self.plain(np_) and self.plain(nq)):
+                    continue
+                if abs(p[0] - nq[0]) + abs(p[1] - nq[1]) != 1 or abs(q[0] - np_[0]) + abs(q[1] - np_[1]) != 1:
+                    continue
+                gap = (index[q] - index[p]) % len(tiles)
+                if min(gap, len(tiles) - gap) < self.opts.pinch / 3:
+                    continue
+                if any(self.attached[t] for t in (p, q, np_, nq)):
+                    continue
+                self.turn(p, towards(p, nq))
+                self.turn(q, towards(q, np_))
+                self.nxt[p], self.prv[nq] = nq, p
+                self.nxt[q], self.prv[np_] = np_, q
+                for t in (p, q, np_, nq):
+                    self.attached[t] += 1  # the valve's four belts stay where they are
+                self.split_off(loop, np_, p, q, np_, nq)
+                return True
+        return False
+
+    def split_off(self, old, start, p, q, np_, nq):
+        part = self.loop_tiles(start)
+        members = set(part)
+        reader_tile = next(t for t in part if self.plain(t) and self.occ[t]["id"] != old.reader)
+        new = Loop(self.occ[reader_tile]["id"], start)
+        new.tier = old.tier
+        new.length = sum(1 for _ in part)
+        old.length -= new.length
+        if old.start in members:
+            old.start = next(t for t in self.loop_tiles(p) if t not in members)
+        self.attached[reader_tile] += 1
+        self.op("r", new.reader)
+        for t in part:
+            self.occ[t]["loop"] = new
+        if self.occ_of_reader(old) in members:
+            # the old reader went with this half, so the two swap readers
+            new.reader, old.reader = old.reader, new.reader
+        for m in self.machines.values():
+            if m.loop is old and m.touches and m.touches[0] in members:
+                m.loop = new
+            if m.gated and m.loop in (old, new):
+                self.op("uw", m.gated)
+                self.wire_gate(m, m.item, m.loop)
+        self.loops.append(new)
+        self.valves.append({"p": p, "q": q, "np": np_, "nq": nq, "a": old, "b": new, "open": False, "until": self.tick + 1800})
+        self.counts["pinch"] += 1
+
+    def occ_of_reader(self, loop):
+        for t in self.loop_tiles(loop.start):
+            if self.occ[t]["id"] == loop.reader:
+                return t
+        return None
+
+    def run_valves(self):
+        """Opening a valve joins two loops for a few seconds; items cross, then it shuts."""
+        for v in self.valves:
+            if v["open"] and self.tick >= v["until"]:
+                self.op("d", self.occ[v["p"]]["id"], towards(v["p"], v["nq"]))
+                self.op("d", self.occ[v["q"]]["id"], towards(v["q"], v["np"]))
+                v["open"], v["until"] = False, self.tick + self.rng.randint(600, 1800)
+            elif not v["open"] and self.tick >= v["until"]:
+                self.op("d", self.occ[v["p"]]["id"], towards(v["p"], v["np"]))
+                self.op("d", self.occ[v["q"]]["id"], towards(v["q"], v["nq"]))
+                v["open"], v["until"] = True, self.tick + self.rng.randint(600, 1200)
+                self.counts["valve_open"] += 1
+
+    def add_splitter(self):
+        """A splitter across two neighbouring belts running the same way, on one loop or two."""
+        loop = self.rng.choice(self.loops)
+        tiles = self.loop_tiles(loop.start)
+        for a in self.rng.sample(tiles, min(80, len(tiles))):
+            ca = self.occ[a]
+            if not self.plain(a) or self.attached[a]:
+                continue
+            flow = VEC[ca["dir"]]
+            if self.prv[a] != add(a, flow, -1) or self.nxt[a] != add(a, flow):
+                continue
+            for perp in ((-flow[1], flow[0]), (flow[1], -flow[0])):
+                b = add(a, perp)
+                cb = self.occ.get(b)
+                if not (self.plain(b) and cb["dir"] == ca["dir"]) or self.attached[b]:
+                    continue
+                if self.prv[b] != add(b, flow, -1) or self.nxt[b] != add(b, flow):
+                    continue
+                sid = self.new_id()
+                self.op("sp2", sid, ca["id"], cb["id"], (a[0] + b[0]) / 2 + 0.5, (a[1] + b[1]) / 2 + 0.5, ca["dir"])
+                ca["kind"] = cb["kind"] = "splitter"
+                ca["id"] = cb["id"] = sid
+                self.counts["splitter"] += 1
+                return True
+        return False
+
+    def upgrade(self, loop):
+        """A crowded loop goes up a belt tier, keeping its items. Longer undergrounds come with it."""
+        if loop.tier + 1 >= len(TIERS):
+            return
+        loop.tier += 1
+        belt, under, _ = TIERS[loop.tier]
+        for t in self.loop_tiles(loop.start):
+            c = self.occ[t]
+            if c["kind"] == "belt":
+                self.op("tier", c["id"], belt)
+            elif c["kind"] == "under":
+                self.op("tier", c["id"], under)
+        self.op("r", loop.reader)
+        for m in self.machines.values():
+            if m.loop is loop and m.gated:
+                self.wire_gate(m, m.item, loop)
+        self.counts["upgrade"] += 1
+
+    def add_chest(self, loop):
+        """A one-stack chest beside the loop: fills when an item is plentiful, pays back when scarce."""
+        rich = [i for i in ITEMS if loop.counts.get(i, 0) > 0.8 * self.quota(loop, i)]
+        if not rich:
+            return False
+        item = self.rng.choice(rich)
+        tiles = [t for t in self.loop_tiles(loop.start) if self.plain(t)]
+        for t in self.rng.sample(tiles, min(60, len(tiles))):
+            for v in VEC.values():
+                if self.chest_line(loop, item, t, v):
+                    return True
+        return False
+
+    def chest_line(self, loop, item, t, v):
+        """Belt, inserter, chest in a line. It turns round: in when plentiful, out when scarce."""
+        i1, c1 = add(t, v), add(t, v, 2)
+        if not (self.free(i1) and self.free(c1)):
+            return False
+        iid, cid = self.new_id(), self.new_id()
+        self.op("chest", cid, c1[0] + 0.5, c1[1] + 0.5)
+        self.occ[c1] = {"kind": "chest", "id": cid}
+        self.op("i", iid, i1[0] + 0.5, i1[1] + 0.5, DIR[(-v[0], -v[1])], item)
+        self.occ[i1] = {"kind": "inserter", "id": iid}
+        self.attached[t] += 1
+        self.chests.append({"id": iid, "item": item, "loop": loop, "tile": i1, "v": v, "filling": True})
+        self.counts["chest"] += 1
+        return True
+
+    def run_chests(self):
+        for ch in self.chests:
+            have = ch["loop"].counts.get(ch["item"], 0)
+            q = self.quota(ch["loop"], ch["item"])
+            if ch["filling"] and have < 0.3 * q:
+                ch["filling"] = False
+                self.op("d", ch["id"], DIR[ch["v"]])  # picks from the chest, drops on the belt
+                self.counts["chest_turn"] += 1
+            elif not ch["filling"] and have > 0.8 * q:
+                ch["filling"] = True
+                self.op("d", ch["id"], DIR[(-ch["v"][0], -ch["v"][1])])
+                self.counts["chest_turn"] += 1
+
+    # ---- machines
+    def wire_gate(self, m, item, loop):
+        """Engine-side back-pressure: this output only runs while the loop holds few of its item."""
+        self.op("w", loop.reader, m.gated)
+        self.op("g", m.gated, item, self.quota(loop, item))
+
+    def quota(self, loop, item):
+        return max(self.opts.quota_min, int(loop.length * 8 * self.opts.fill / len(ITEMS)))
+
+    def bud(self, loop, item):
+        """Build the maker of item against two neighbouring belts, or a lab when item is None."""
+        name = RECIPE[item][0] if item else "slime-lab"
+        size = SIZE[name]
+        field = self.field(ORE_OF.get(item, "iron-ore")) if item else {}
+        tiles = self.loop_tiles(loop.start)
+        spots = []
+        for t in self.rng.sample(tiles, min(160, len(tiles))):
+            u = self.nxt[t]
+            if abs(u[0] - t[0]) + abs(u[1] - t[1]) != 1 or not (self.plain(t) and self.plain(u)):
+                continue
+            along = (u[0] - t[0], u[1] - t[1])
+            for v in ((-along[1], along[0]), (along[1], -along[0])):
+                i1, i2 = add(t, v), add(u, v)
+                if not (self.free(i1) and self.free(i2)):
+                    continue
+                for shift in range(size - 1):
+                    near = add(add(i1, v), along, -shift)
+                    box = [add(add(near, along, x), v, y) for x in range(size) for y in range(size)]
+                    if all(self.free(q) for q in box):
+                        cost = field.get(box[0], 0) * (0.3 if item in ("iron-plate", "copper-plate") else 0)
+                        spots.append((cost + self.rng.uniform(0, 12), t, u, v, box))
+                        break
+        if not spots:
+            self.room_wanted += 4
+            self.counts["no_site"] += 1
+            return False
+        _, t, u, v, box = min(spots, key=lambda s: s[0])
+        corner = (min(q[0] for q in box), min(q[1] for q in box))
+        m = Machine(self.new_id(), name, corner, item)
+        self.op("m", m.id, name, corner[0] + size / 2, corner[1] + size / 2, N, item if name == "slime-assembler" else None)
+        for q in m.tiles:
+            self.occ[q] = {"kind": "machine", "machine": m}
+        m.loop, m.born = loop, self.tick
+        i1, i2 = add(t, v), add(u, v)
+        back = (-v[0], -v[1])
+        in_id = self.new_id()
+        self.op("i", in_id, i1[0] + 0.5, i1[1] + 0.5, DIR[back], None)
+        self.occ[i1] = {"kind": "inserter", "id": in_id}
+        m.inserters.append((i1, in_id))
+        m.touches.append(t)
+        self.attached[t] += 1
+        if item:
+            out_id = self.new_id()
+            self.op("i", out_id, i2[0] + 0.5, i2[1] + 0.5, DIR[v], None)
+            self.occ[i2] = {"kind": "inserter", "id": out_id}
+            m.inserters.append((i2, out_id))
+            m.touches.append(u)
+            self.attached[u] += 1
+            m.gated = out_id
+            self.wire_gate(m, item, loop)
+        self.machines[m.id] = m
+        self.counts[name] += 1
+        if name == "slime-lab":
+            self.labs.append(m)
+        return True
+
+    def place_drill(self, loop, item):
+        """A drill dropping straight on a belt tile, wherever the loop has reached enough ore."""
+        field = self.field(item)
+        tiles = [t for t in self.loop_tiles(loop.start) if self.plain(t) and field.get(t, 99) <= 3]
+        self.rng.shuffle(tiles)
+        for t in tiles[:60]:
+            for d, v in VEC.items():
+                c = add(t, v, -2)
+                box = [(c[0] + x, c[1] + y) for x in (-1, 0, 1) for y in (-1, 0, 1)]
+                if not all(self.free(q) for q in box):
+                    continue
+                n = sum(1 for x in range(-2, 3) for y in range(-2, 3) if self.ore.get((c[0] + x, c[1] + y)) == item)
+                if n < 8:
+                    continue
+                m = Machine(self.new_id(), "slime-drill", (c[0] - 1, c[1] - 1), item)
+                self.op("m", m.id, "slime-drill", c[0] + 0.5, c[1] + 0.5, d, item)
+                for q in m.tiles:
+                    self.occ[q] = {"kind": "machine", "machine": m}
+                m.loop, m.born, m.gated = loop, self.tick, m.id
+                m.touches.append(t)
+                self.attached[t] += 1
+                self.wire_gate(m, item, loop)
+                self.machines[m.id] = m
+                self.counts["slime-drill"] += 1
+                return True
+        return False
+
+    def kill(self, m):
+        """A machine in a bad spot dies and leaves its contents on the ground."""
+        for t, iid in m.inserters:
+            self.occ.pop(t, None)
+            self.op("x", iid)
+        for t in m.touches:
+            self.attached[t] -= 1
+        for t in m.tiles:
+            self.occ.pop(t, None)
+        self.op("x", m.id)
+        del self.machines[m.id]
+        if m in self.labs:
+            self.labs.remove(m)
+        self.counts["died"] += 1
+
+    # ---- demand
+    def makers(self, item):
+        return [m for m in self.machines.values() if m.item == item]
+
+    def ready(self, key, ticks):
+        if self.tick < self.cooldown.get(key, 0):
+            return False
+        self.cooldown[key] = self.tick + ticks
+        return True
+
+    def needs(self, loop):
+        """Items this loop's machines are hungry for and the belt doesn't hold."""
+        short = set()
+        for m in self.machines.values():
+            if m.loop is not loop or m.name == "slime-drill" or m.share(STARVED) < 0.5 or self.tick - m.born < 600:
+                continue
+            wanted = [PACK] if m.name == "slime-lab" else RECIPE[m.item][1]
+            for item in wanted:
+                # on a long loop a few items in transit don't mean the machine will see one soon
+                if loop.counts.get(item, 0) < max(3, loop.length / 40):
+                    short.add(item)
+        return short
+
+    def demand(self):
+        for loop in self.loops:
+            if not self.labs and self.bud(loop, None):
+                continue
+            short = self.needs(loop)
+            for item in sorted(short):
+                makers = self.makers(item)
+                if item.endswith("-ore"):
+                    if makers and not self.ready(("ore", id(loop), item), 1800):
+                        continue
+                    if self.place_drill(loop, item):
+                        continue
+                    for _ in range(self.opts.seek_rate):
+                        self.seek(loop, item)
+                    continue
+                busy = sum(m.share({"working"}) for m in makers) / max(1, len(makers))
+                if (not makers or busy > 0.7) and self.ready(("bud", item), 2700 if makers else 120):
+                    self.bud(loop, item)
+            if self.tick > self.next_lab_at() and self.labs and all(m.share({"working"}) > 0.7 for m in self.labs):
+                if len(self.labs) < 12 and self.ready("lab", 7200):
+                    self.bud(loop, None)
+            if self.room_wanted > 0 and self.stock > 12:
+                self.room_wanted -= 1
+                self.make_room(loop)
+            if self.opts.writhe > 0 and self.rng.random() < self.opts.writhe:
+                self.writhe(loop)
+            if self.opts.tunnel > 0 and self.rng.random() < 0.02 * self.opts.tunnel:
+                self.tunnel_run(loop)
+            if self.opts.reverse > 0 and not self.valves and self.rng.random() < self.opts.reverse / (3600 / CYCLE):
+                self.reverse(loop)
+            crowded = sum(1 for m in self.machines.values() if m.loop is loop) >= 10
+            if self.opts.tier and crowded and self.ready(("tier", id(loop)), 7200):
+                self.upgrade(loop)
+            if self.opts.chest > 0 and len(self.chests) < 16 and self.rng.random() < 0.01 * self.opts.chest:
+                self.add_chest(loop)
+            if self.opts.pinch > 0 and loop.length > self.opts.pinch and len(self.loops) < 4 and self.ready(("pinch", id(loop)), 7200):
+                self.pinch(loop)
+                break  # the list of loops changed
+
+    def next_lab_at(self):
+        return len(self.labs) * 9000
+
+    def make_room(self, loop):
+        """Bulge somewhere there's open ground, to make a site for a machine."""
+        tiles = self.loop_tiles(loop.start)
+        best = None
+        for a in self.rng.sample(tiles, min(30, len(tiles))):
+            b = self.nxt[a]
+            flow = (b[0] - a[0], b[1] - a[1])
+            if flow not in DIR or not (self.plain(a) and self.plain(b)):
+                continue
+            for n in ((-flow[1], flow[0]), (flow[1], -flow[0])):
+                open_ground = sum(1 for x in range(-4, 5) for y in range(-4, 5) if self.free(add(a, (n[0] * 3 + x, n[1] * 3 + y))))
+                if self.free(add(a, n)) and self.free(add(b, n)) and (best is None or open_ground > best[0]):
+                    best = (open_ground, a, n)
+        if best:
+            self.bulge(best[1], best[2])
+
+    def reverse(self, loop):
+        """The whole loop runs the other way. Belts keep their items, so everything sloshes back."""
+        tiles = self.loop_tiles(loop.start)
+        unders = [t for t in tiles if self.occ[t]["kind"] == "under"]
+        for t in tiles:
+            p = self.prv[t]
+            if self.occ[t]["kind"] == "belt":
+                self.turn(t, towards(t, p))
+        done = set()
+        for t in unders:
+            if t in done:
+                continue
+            mate = self.nxt[t] if self.occ[self.nxt[t]]["kind"] == "under" and self.occ[t].get("axis") is not None else self.prv[t]
+            self.op("rot", self.occ[t]["id"])
+            done.update((t, mate))
+            for q in (t, mate):
+                f = VEC[self.occ[q]["dir"]]
+                self.occ[q]["dir"] = DIR[(-f[0], -f[1])]
+        self.nxt, self.prv = self.swapped(tiles)
+        self.counts["reverse"] += 1
+
+    def swapped(self, tiles):
+        nxt, prv = dict(self.nxt), dict(self.prv)
+        for t in tiles:
+            nxt[t], prv[t] = self.prv[t], self.nxt[t]
+        return nxt, prv
+
+    # ---- loop
+    def load_map(self):
+        data = self.r.call(c="map", r=self.opts.radius)
+        w = data.get("water") or []
+        self.water = {(int(w[i]), int(w[i + 1])) for i in range(0, len(w), 2)}
+        self.ore = {(x, y): name for name, x, y in data.get("ore") or []}
+
+    def choose_home(self):
+        def middle(name):
+            ts = sorted((t for t, o in self.ore.items() if o == name), key=lambda t: t[0] ** 2 + t[1] ** 2)[:300]
+            return (sum(t[0] for t in ts) / len(ts), sum(t[1] for t in ts) / len(ts))
+        i, c = middle("iron-ore"), middle("copper-ore")
+        mx, my = (i[0] + c[0]) / 2, (i[1] + c[1]) / 2
+        # away from both patches, along the perpendicular to the line between them
+        dx, dy = c[0] - i[0], c[1] - i[1]
+        size = math.hypot(dx, dy) or 1
+        best = None
+        for side in (1, -1):
+            hx, hy = mx - side * dy / size * self.opts.home_dist, my + side * dx / size * self.opts.home_dist
+            home = (int(hx) - 5, int(hy) - 3)
+            box = [(home[0] + x, home[1] + y) for x in range(-6, 18) for y in range(-6, 14)]
+            bad = sum(1 for t in box if not self.free(t) or t in self.ore)
+            if best is None or bad < best[0]:
+                best = (bad, home)
+        return best[1]
+
+    def flush_and_step(self, n):
+        ops, self.pending = self.pending, []
+        for i in range(0, len(ops), 400):
+            self.r.call(c="ops", ops=ops[i:i + 400])
+        self.r.call(c="step", n=n)
+        while True:
+            st = self.r.call(c="results")
+            if not st.get("ran"):
+                break
+        if ops:
+            res = st.get("results") or []
+            for i, ok in enumerate(res):
+                if not ok:
+                    self.counts["failed_ops"] += 1
+                    self.counts["fail_" + ops[i][0]] += 1
+            self.log.write(json.dumps({"tick": st.get("applied"), "ops": ops}, separators=(",", ":")) + "\n")
+            self.log.flush()
+
+    def think(self, state):
+        self.tick = state["tick"]
+        self.stock += self.opts.income * CYCLE / 60
+        for mid, status, _ in state["machines"]:
+            if mid in self.machines:
+                self.machines[mid].history.append(status)
+        for loop in self.loops:
+            loop.counts = state["loops"].get(str(loop.reader)) or {}
+        self.demand()
+        self.run_valves()
+        self.run_chests()
+        if self.opts.splitter > 0 and self.counts["splitter"] < 60 and self.rng.random() < 0.02 * self.opts.splitter:
+            self.add_splitter()
+        for loop in self.loops:
+            if self.tick >= loop.gate_at:
+                loop.gate_at = self.tick + 3600
+                for m in self.machines.values():
+                    if m.loop is loop and m.gated:
+                        self.op("g", m.gated, m.item, self.quota(loop, m.item))
+        if self.opts.die:
+            self.reap()
+
+    def reap(self):
+        """Machines whose output has stayed gated shut for a while die, unless they're the last of their kind."""
+        for m in list(self.machines.values()):
+            if self.tick - m.born < 14400 or m.name == "slime-lab" or len(m.history) < m.history.maxlen:
+                continue
+            overbuilt = m.share(BLOCKED) > 0.9 and len(self.makers(m.item)) > 1
+            if overbuilt and self.rng.random() < 0.01:
+                self.kill(m)
+
+    def check(self):
+        """Every belt is on exactly one closed loop and points at the next tile."""
+        bad = []
+        for loop in self.loops:
+            for t in self.loop_tiles(loop.start):
+                n = self.nxt[t]
+                c = self.occ.get(t)
+                if not c:
+                    bad.append((t, "missing"))
+                elif c["kind"] == "belt" and add(t, VEC[c["dir"]]) != n:
+                    bad.append((t, "aim"))
+        return bad
+
+    def stats(self, state):
+        by = collections.Counter(m.name for m in self.machines.values())
+        status = collections.Counter(s for _, s, _ in state["machines"])
+        return {"tick": state["tick"], "belts": sum(lp.length for lp in self.loops), "loops": len(self.loops), "machines": dict(by),
+                "status": dict(status), "made": state["made"], "used": state["used"], "research": state.get("research"),
+                "progress": state.get("progress"), "researched": state["researched"], "ground": state["ground"],
+                "stock": round(self.stock), "items": {str(lp.reader): lp.counts for lp in self.loops}, "counts": dict(self.counts)}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("run")
+    ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--minutes", type=float, default=40)
+    ap.add_argument("--port", type=int, default=27015)
+    ap.add_argument("--radius", type=int, default=200)
+    ap.add_argument("--budget", type=float, default=300)
+    ap.add_argument("--income", type=float, default=0.5, help="new belts per game second")
+    ap.add_argument("--noise", type=float, default=3, help="randomness in where a loop bulges")
+    ap.add_argument("--fill", type=float, default=0.5, help="share of a loop's capacity the gates allow")
+    ap.add_argument("--quota-min", type=int, default=12, help="a gate never closes below this count")
+    ap.add_argument("--home-dist", type=float, default=30, help="how far the first lab sits from the ore")
+    ap.add_argument("--seek-rate", type=int, default=2, help="bulges per cycle towards ore")
+    ap.add_argument("--hop", type=int, default=1, help="bulges may tunnel under what blocks them")
+    ap.add_argument("--tunnel", type=float, default=0, help="how often straight runs become undergrounds")
+    ap.add_argument("--align", type=float, default=0, help="pull towards neighbouring belts going the same way")
+    ap.add_argument("--writhe", type=float, default=0.15, help="chance per cycle of an idle bulge or retraction")
+    ap.add_argument("--reverse", type=float, default=0, help="whole-loop reversals per game minute")
+    ap.add_argument("--pinch", type=int, default=0, help="a loop longer than this splits in two, with a valve")
+    ap.add_argument("--splitter", type=float, default=0, help="how often splitters join parallel belts")
+    ap.add_argument("--tier", type=int, default=0, help="crowded loops upgrade to fast belts")
+    ap.add_argument("--chest", type=float, default=0, help="how often one-stack buffer chests get added")
+    ap.add_argument("--die", type=int, default=1, help="idle machines die")
+    args = ap.parse_args()
+    rng = random.Random(args.seed)
+    r = Rcon(args.port, "p")
+    log = open(os.path.join(args.run, "ops.jsonl"), "w")
+    stats = open(os.path.join(args.run, "stats.jsonl"), "w")
+    c = Colony(r, rng, log, args)
+    r.call(c="pause", v=True)
+    r.call(c="speed", v=1000)
+    c.op("setup", args.radius + 32)
+    c.flush_and_step(2)
+    c.load_map()
+    home = c.choose_home()
+    print("home", home, "ore tiles", len(c.ore), flush=True)
+    c.tick = r.call(c="results")["tick"]
+    c.start_loop(home)
+    end = args.minutes * 3600
+    tick, next_print = 0, 0
+    while tick < end:
+        c.flush_and_step(CYCLE)
+        state = r.call(c="read", readers=[lp.reader for lp in c.loops])
+        tick = state["tick"]
+        c.think(state)
+        if tick >= next_print:
+            s = c.stats(state)
+            stats.write(json.dumps(s) + "\n")
+            stats.flush()
+            print(int(tick / 3600), "min belts", s["belts"], s["machines"], "made", s["made"], "used", s["used"], "res", s["researched"],
+                  "ground", s["ground"], "stock", s["stock"], "items", list(s["items"].values())[:1], flush=True)
+            next_print = tick + 18000
+    s = c.stats(state)
+    stats.write(json.dumps(s) + "\n")
+    print(json.dumps(s))
+    print("broken", c.check()[:6])
+
+
+if __name__ == "__main__":
+    main()
