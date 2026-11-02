@@ -613,6 +613,7 @@ class Colony:
             self.counts["no_site"] += 1
             return False
         _, t, u, v, box = min(spots, key=lambda s: s[0])
+        along = (u[0] - t[0], u[1] - t[1])
         corner = (min(q[0] for q in box), min(q[1] for q in box))
         m = Machine(self.new_id(), name, corner, item, size)
         self.machine_op(m, v, along)

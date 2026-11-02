@@ -279,6 +279,32 @@ script.on_event(defines.events.on_tick, function()
     local r = replay.ops[game.tick]
     if r then run_ops(helpers.json_to_table(r), nil) end
     -- Pack counts at the ticks the live run logged, to check the replay stayed in step.
+    -- what the platform's asteroids and Nauvis's generated area look like, to find where a replay drifts
+    -- what the platform's asteroids and Nauvis's generated area look like, to find where a replay drifts
+    if storage.platform and game.tick >= 2000 and game.tick <= 3000 and game.tick % 10 == 0 then
+      local t = {game.tick}
+      for id, e in pairs(storage.machines) do
+        if e.valid then
+          t[#t + 1] = id .. ":" .. e.name:sub(1, 4) .. ":" .. ((e.type == "assembling-machine" or e.type == "furnace") and (e.products_finished .. "/" .. string.format("%.3f", e.crafting_progress)) or "-") .. ":" .. e.get_item_count()
+        end
+      end
+      helpers.write_file("fine.txt", table.concat(t, " ") .. "\n", true)
+    end
+    if storage.platform and game.tick % 600 == 0 then
+      local ch = storage.platform.find_asteroid_chunks_filtered{}
+      local h = 0
+      for _, c in pairs(ch) do h = (h + math.floor(c.position.x * 64) * 31 + math.floor(c.position.y * 64)) % 1000000007 end
+      local gen = 0
+      for _ in game.surfaces.nauvis.get_chunks() do gen = gen + 1 end
+      local done, energy, names = 0, 0, {}
+      for id, e in pairs(storage.machines) do
+        if e.valid then
+          if e.type == "assembling-machine" or e.type == "furnace" then done = done + e.products_finished end
+          energy = energy + math.floor(e.energy)
+        end
+      end
+      helpers.write_file("trace.txt", table.concat({game.tick, #ch, h, gen, storage.delivered, done, energy}, " ") .. "\n", true)
+    end
     if replay.check[game.tick] then
       local st = game.forces.player.get_item_production_statistics(surf())
       helpers.write_file("check.txt", game.tick .. " " .. st.get_input_count(pack()) .. " " .. delivered(st) .. "\n", true)

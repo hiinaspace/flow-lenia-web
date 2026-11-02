@@ -96,11 +96,17 @@ and death) and changes the ground and the chain:
   whatever lies on it.
 - **Food.** Collectors sit on the rim facing out, one chunk kind each, and seek open sky that no
   collector of their kind already sweeps. Their gated output inserters put chunks on the loop.
+  Chunks only drift in from open space, so a collector goes once the platform has built over
+  30% of the area in front of it.
+- **Islands.** When no collector fits on a loop, a small loop of its own sprouts four tiles off a
+  straight run, out towards open sky. A long inserter, which reaches two tiles each way, carries
+  chunks across the gap onto the parent loop while the parent is short. Unless something else is
+  built there, the floor between goes back to space. Floor stays under every underground's span.
 - **Chain.** Crushers make iron ore, carbon and ice, an electric furnace makes plates, and
   assemblers make space science. Filtered inserters from the first loop, which rings the hub, feed
   science into the hub. The mod empties it every second and counts what arrived.
-- **Power.** Solar panels and medium poles, real. A panel gives 60 kW here, so a crusher needs
-  about nine. Poles go wherever something built is out of reach.
+- **Power.** Solar panels, real. A panel gives 60 kW here, so a crusher needs about nine. A
+  platform is one electric network, so there are no poles. Panels keep a tile clear of belts.
 - **Excess.** A loop holding twice its quota of something gets a filtered inserter that throws
   the surplus off the edge while the count stays high.
 
@@ -110,8 +116,8 @@ and death) and changes the ground and the chain:
 First runs (3 seeds, 60 min): 4,300-4,600 packs delivered each, first pack at about 4 min, and
 the game agreed with the model on every belt. Each colony ended with 27-31 collectors, 8
 assemblers (the cap), 3 crushers, 1 furnace, about 57 panels and 1,450-1,800 floor tiles. Output
-is capped by the assembler limit and four hub inserters, so it saturates much as the Nauvis loops
-did; late in each run plates ran short and ice piled up.
+was capped by the assembler limit and four hub inserters, so it saturated much as the Nauvis
+loops did; late in each run plates ran short and ice piled up. The caps are now 40 and 12.
 
 Engine rules learned on the way:
 
@@ -123,5 +129,12 @@ Engine rules learned on the way:
   `verify` also counts undergrounds without a partner, since directions alone miss that break.
 - Scripted entities ignore floor and surface conditions (a stone furnace goes down fine), and
   scripted poles connect themselves. An inserter dropping over space destroys the item.
+- Replays: `slime/replaycheck.py` replays a run's log on a headless server and matches the live
+  pack counts exactly. A replay with any player in the game, single-player client or a client
+  connected to the server, drifts on a platform: one crusher runs a tick behind from about tick
+  2,460, and it compounds to a few percent of packs. Not screenshots, game speed, map generation
+  or the character. Nauvis replays never showed it. So clips build exactly what the run built,
+  but their production is only close. The mod logs `trace.txt` every 10 s during a replay to
+  compare runs. A server overwrites the save it started from when it exits; give it a copy.
 - Console commands run in the scenario, not the mod; `/colony {"c":"lua","src":...}` runs Lua with
   the colony's own storage.
