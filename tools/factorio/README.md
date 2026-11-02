@@ -119,6 +119,12 @@ assemblers (the cap), 3 crushers, 1 furnace, about 57 panels and 1,450-1,800 flo
 was capped by the assembler limit and four hub inserters, so it saturated much as the Nauvis
 loops did; late in each run plates ran short and ice piled up. The caps are now 40 and 12.
 
+With islands, boxed-in collectors retiring, no poles and the caps lifted (3 seeds, 60 min):
+3,800-4,900 packs, every belt and underground intact. Colonies are smaller (680-1,320 floor tiles)
+and churn more: 9-28 collectors per run were retired as the platform grew round them, and 0-2
+islands sprouted per run. They still stop at 3 crushers and 1 furnace, with 10-12 assemblers
+waiting on ingredients.
+
 Engine rules learned on the way:
 
 - The collector's back two rows need floor and the four rows in front of it must be open space,
