@@ -92,21 +92,25 @@ space science with no void-powered buildings. It reuses `loops.py` (loops, bulge
 and death) and changes the ground and the chain:
 
 - **Floor.** There is none beyond the hub's starter square until the colony lays it: every tile
-  it builds on gets foundation, and a tile left empty for 30 s goes back to space, dropping
-  whatever lies on it.
+  it builds on gets foundation. As in the game, the floor stays one piece with no holes: a
+  piece that would be cut off gets the shortest joining path, and enclosed empty tiles are filled
+  (a collector facing into one goes first). A tile left empty for 30 s goes back to space if it's
+  on the edge and taking it keeps the floor whole, dropping whatever lies on it. Floor stays
+  under every underground's span, and is laid there before the undergrounds go down.
 - **Food.** Collectors sit on the rim facing out, one chunk kind each, and seek open sky that no
   collector of their kind already sweeps. Their gated output inserters put chunks on the loop.
   Chunks only drift in from open space, so a collector goes once the platform has built over
   30% of the area in front of it.
-- **Islands.** When no collector fits on a loop, a small loop of its own sprouts four tiles off a
-  straight run, out towards open sky. A long inserter, which reaches two tiles each way, carries
-  chunks across the gap onto the parent loop while the parent is short. Unless something else is
-  built there, the floor between goes back to space. Floor stays under every underground's span.
 - **Chain.** Crushers make iron ore, carbon and ice, an electric furnace makes plates, and
   assemblers make space science. Filtered inserters from the first loop, which rings the hub, feed
   science into the hub. The mod empties it every second and counts what arrived.
 - **Power.** Solar panels, real. A panel gives 60 kW here, so a crusher needs about nine. A
-  platform is one electric network, so there are no poles. Panels keep a tile clear of belts.
+  platform is one electric network, so there are no poles. Panels go anywhere they fit, rather
+  inside than on the rim, and keep a tile clear of belts.
+- **Cost (`--cost N`, off by default).** Growth is paid in iron plates: N per floor tile, 1 per
+  belt, 20 per machine, 10 per panel, refunded when taken back. A filtered inserter stocks spare
+  plates into the hub while the stock is under 300, and a low stock makes plates short, so
+  furnaces and their supply grow.
 - **Excess.** A loop holding twice its quota of something gets a filtered inserter that throws
   the surplus off the edge while the count stays high.
 
@@ -123,7 +127,11 @@ With islands, boxed-in collectors retiring, no poles and the caps lifted (3 seed
 3,800-4,900 packs, every belt and underground intact. Colonies are smaller (680-1,320 floor tiles)
 and churn more: 9-28 collectors per run were retired as the platform grew round them, and 0-2
 islands sprouted per run. They still stop at 3 crushers and 1 furnace, with 10-12 assemblers
-waiting on ingredients.
+waiting on ingredients. Islands broke the game's rule that a platform is one piece and are gone.
+
+With the floor whole and hole-free (3 seeds, 60 min, `game_floor` checked against the model):
+3,200-4,170 packs, 850-1,490 floor tiles, 9-23 collectors. With `--cost 1`: 2,450-3,510 packs and
+the stock held between 100 and 300 plates; furnaces grew to 3 on one seed of three.
 
 Engine rules learned on the way:
 
@@ -135,6 +143,11 @@ Engine rules learned on the way:
   `verify` also counts undergrounds without a partner, since directions alone miss that break.
 - Scripted entities ignore floor and surface conditions (a stone furnace goes down fine), and
   scripted poles connect themselves. An inserter dropping over space destroys the item.
+- Laying floor under an underground pair that was placed over empty space trips an engine
+  assertion (`UndergroundBelt.cpp:1093`) and the server crashes. The brain writes each batch to
+  `ops.jsonl.pending` before sending it, so a crash leaves the batch that caused it.
+- `render.py` runs the client in a private headless Weston (`--desktop` to show it), so no
+  window appears on S's desktop.
 - Replays: `slime/replaycheck.py` replays a run's log on a headless server and matches the live
   pack counts exactly. A replay with any player in the game, single-player client or a client
   connected to the server, drifts on a platform: one crusher runs a tick behind from about tick

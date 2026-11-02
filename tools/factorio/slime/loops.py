@@ -845,6 +845,8 @@ class Colony:
 
     def flush_and_step(self, n):
         ops, self.pending = self.pending, []
+        with open(self.log.name + ".pending", "w") as f:  # what was sent, if the game dies running it
+            json.dump(ops, f)
         for i in range(0, len(ops), 400):
             self.r.call(c="ops", ops=ops[i:i + 400])
         self.r.call(c="step", n=n)
@@ -1008,6 +1010,9 @@ def run(cls, args):
     bad = r.call(c="verify", belts=belts)
     print("game broken", bad)
     s["game_broken"] = bad.get("bad", -1)
+    if hasattr(c, "floor_shape"):
+        s["floor_shape"] = c.floor_shape()
+        print("floor", s["floor_shape"])
     stats.write(json.dumps(s) + "\n")
     stats.close()
 

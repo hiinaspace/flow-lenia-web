@@ -3,8 +3,8 @@
 
 The loop brain at heart: closed belt loops, outputs gated by a circuit read of the loop, machines
 budding where an item is short. What changes is the ground. There is none until the colony lays it:
-every tile it builds on gets platform foundation, and a tile left empty for a while is taken back,
-dropping whatever lies on it into space. Collectors sit on the rim and catch the asteroid chunks
+every tile it builds on gets platform foundation, kept as one piece with no holes as the game
+requires, and an empty edge tile is taken back after a while, dropping whatever lies on it into space. Collectors sit on the rim and catch the asteroid chunks
 drifting past; crushers turn chunks into iron ore, carbon and ice; furnaces and assemblers make space
 science, and inserters feed it into the hub, which the mod empties. Power is real: solar panels, added as
 the machines need them; a platform is one electric network, so there are no poles.
@@ -31,6 +31,7 @@ RECIPE = {
 }
 CRUSHING = {"iron-ore": "metallic-asteroid-crushing", "carbon": "carbonic-asteroid-crushing", "ice": "oxide-asteroid-crushing"}
 KW = {CRUSHER: 540, FURNACE: 180, ASM: 150, COLLECTOR: 72}
+MACHINE_COST, PANEL_COST = 20, 10  # in iron plates, with --cost; a belt is 1 and a tile of floor --cost
 PANEL_KW = 60  # the platform's solar-power property is 100 in Nauvis orbit
 INSERTER_KW = 15
 FLOOR, SPACE = "space-platform-foundation", "empty-space"
@@ -49,13 +50,13 @@ class Platform(Colony):
         self.idle_floor = {}
         self.panels = []
         self.tosses = {}
-        self.parent = {}  # island loop -> the loop it feeds
-        self.bridges = []
+        self.exterior = set()
         self.open_at, self.open_dist = -1e9, {}
 
     # ---- the ground
     def sync_floor(self):
-        """Foundation under everything built; empty tiles go back to space after a while."""
+        """Foundation under everything built, kept as one piece with no holes, as the game requires.
+        A tile left empty for a while goes back to space if it's on the edge and the floor stays whole."""
         want = {t for t, c in self.occ.items() if c["kind"] != "void" and not c.get("nofloor")} | self.base_floor
         # an underground pair stops connecting if the floor under its span goes
         for t, c in self.occ.items():
@@ -65,25 +66,138 @@ class Platform(Colony):
                 if d > 1:
                     step = ((u[0] - t[0]) // d, (u[1] - t[1]) // d)
                     want |= {add(t, step, k) for k in range(1, d)}
-        new = sorted(want - self.floor)
+        new = want - self.floor
+        new |= self.bridges_to(self.floor | new)
+        whole = self.floor | new
+        outside = self.outside(whole)
+        holes = set()
+        for x in range(min(t[0] for t in whole), max(t[0] for t in whole) + 1):
+            for y in range(min(t[1] for t in whole), max(t[1] for t in whole) + 1):
+                if (x, y) not in whole and (x, y) not in outside:
+                    holes.add((x, y))
+        for t in holes:
+            c = self.occ.get(t)
+            if c and (c["kind"] == "void" or c.get("nofloor")):
+                self.clear_sky(t)  # its owner faces enclosed space now; it goes, and the hole fills next time
+            else:
+                new.add(t)
         if new:
+            new = sorted(new)
             self.op("tile", FLOOR, *[v for t in new for v in t])
             self.floor |= set(new)
+            self.stock -= self.opts.cost * len(new)
             self.counts["floor_laid"] += len(new)
-        gone = []
-        for t in self.floor - want:
-            since = self.idle_floor.setdefault(t, self.tick)
-            if self.tick - since >= self.opts.retract:
-                gone.append(t)
+            outside = self.outside(self.floor)
         for t in want:
             self.idle_floor.pop(t, None)
-        if gone:
-            gone.sort()
-            self.op("tile", SPACE, *[v for t in gone for v in t])
-            for t in gone:
+        gone = []
+        for t in sorted(self.floor - want):
+            since = self.idle_floor.setdefault(t, self.tick)
+            if self.tick - since < self.opts.retract or not any(add(t, v) in outside for v in VEC.values()):
+                continue
+            if self.simple(t):
                 self.floor.discard(t)
+                outside.add(t)
+                gone.append(t)
                 del self.idle_floor[t]
+        if gone:
+            self.op("tile", SPACE, *[v for t in gone for v in t])
+            self.stock += self.opts.cost * len(gone)
             self.counts["floor_taken"] += len(gone)
+        self.exterior = outside
+
+    def outside(self, floor):
+        """Empty tiles joined to the space beyond the platform's bounding box."""
+        x0, x1 = min(t[0] for t in floor) - 1, max(t[0] for t in floor) + 1
+        y0, y1 = min(t[1] for t in floor) - 1, max(t[1] for t in floor) + 1
+        seeds = [(x, y) for x in range(x0, x1 + 1) for y in (y0, y1)] + [(x, y) for x in (x0, x1) for y in range(y0, y1 + 1)]
+        seen = set(seeds)
+        queue = collections.deque(seeds)
+        while queue:
+            t = queue.popleft()
+            for v in VEC.values():
+                q = add(t, v)
+                if q not in seen and q not in floor and x0 <= q[0] <= x1 and y0 <= q[1] <= y1:
+                    seen.add(q)
+                    queue.append(q)
+        return seen
+
+    def simple(self, t):
+        """Taking t away leaves its floor neighbours joined within the 3 by 3 around it."""
+        near = [add(t, v) for v in VEC.values() if add(t, v) in self.floor]
+        if not near:
+            return False
+        window = {(t[0] + x, t[1] + y) for x in (-1, 0, 1) for y in (-1, 0, 1)} & self.floor - {t}
+        seen, queue = {near[0]}, [near[0]]
+        while queue:
+            q = queue.pop()
+            for v in VEC.values():
+                r = add(q, v)
+                if r in window and r not in seen:
+                    seen.add(r)
+                    queue.append(r)
+        return all(q in seen for q in near)
+
+    def bridges_to(self, whole):
+        """Floor paths joining any piece that isn't connected to the hub's, the shortest way."""
+        start = next(iter(self.base_floor))
+        seen, queue = {start}, collections.deque([start])
+        while queue:
+            t = queue.popleft()
+            for v in VEC.values():
+                q = add(t, v)
+                if q in whole and q not in seen:
+                    seen.add(q)
+                    queue.append(q)
+        extra = set()
+        for t in sorted(whole - seen):
+            if t in seen or t in extra:
+                continue
+            # breadth-first out from this piece until it meets the main floor
+            prev, queue, hit = {t: None}, collections.deque([t]), None
+            while queue and hit is None:
+                q = queue.popleft()
+                for v in VEC.values():
+                    r = add(q, v)
+                    if r in prev or not self.floored(r) or abs(r[0]) >= self.opts.radius or abs(r[1]) >= self.opts.radius:
+                        continue
+                    prev[r] = q
+                    if r in seen:
+                        hit = r
+                        break
+                    queue.append(r)
+            q = prev.get(hit) if hit else None
+            while q is not None:
+                if q not in whole:
+                    extra.add(q)
+                q = prev[q]
+            # the whole piece is joined now
+            piece, stack = {t}, [t]
+            while stack:
+                q = stack.pop()
+                for v in VEC.values():
+                    r = add(q, v)
+                    if (r in whole or r in extra) and r not in seen and r not in piece:
+                        piece.add(r)
+                        stack.append(r)
+            seen |= piece
+        self.counts["floor_bridged"] += len(extra)
+        return extra
+
+    def clear_sky(self, t):
+        for m in list(self.machines.values()):
+            if m.name == COLLECTOR and (t in m.sky or t in m.tiles):
+                self.kill(m)
+                self.counts["enclosed"] += 1
+                return
+        for key, ts in list(self.tosses.items()):
+            if ts["drop"] == t:
+                self.op("x", ts["id"])
+                self.occ.pop(ts["tile"], None)
+                self.occ.pop(t, None)
+                self.attached[ts["belt"]] -= 1
+                del self.tosses[key]
+                return
 
     def sky_free(self, t):
         return self.free(t) and t not in self.floor
@@ -100,6 +214,19 @@ class Platform(Colony):
         b = self.nxt[a]
         return all(self.floored(add(t, n, k)) for t in (a, b) for k in range(2, gap + 2))
 
+    def hop(self, a, n, gap):
+        """Floor first: floor appearing under an unpaired underground pair crashes the game."""
+        if not self.hop_ok(a, n, gap):
+            return False
+        b = self.nxt[a]
+        span = sorted({add(t, n, k) for t in (a, b) for k in range(1, gap + 4)} - self.floor)
+        if span:
+            self.op("tile", FLOOR, *[v for t in span for v in t])
+            self.floor |= set(span)
+            self.stock -= self.opts.cost * len(span)
+            self.counts["floor_laid"] += len(span)
+        return super().hop(a, n, gap)
+
     # ---- power: a platform is one electric network, no poles needed
     def demand_kw(self):
         kw = sum(KW.get(m.name, 0) for m in self.machines.values()) * self.opts.load
@@ -114,25 +241,29 @@ class Platform(Colony):
             self.add_panel()
 
     def add_panel(self):
+        """Wherever a panel fits on or beside the platform, rather inside it, leaving the rim to collectors."""
+        if self.opts.cost and self.stock < PANEL_COST:
+            self.counts["cant_afford"] += 1
+            return False
         boxes = []
-        built = [t for t, c in self.occ.items() if c["kind"] not in ("void", "hub")]
-        for p in self.rng.sample(built, min(16, len(built))):
-            for x in range(-3, 2):
-                for y in range(-3, 2):
-                    box = [(p[0] + x + i, p[1] + y + j) for i in range(3) for j in range(3)]
-                    if not all(self.free(t) for t in box):
-                        continue
-                    ring = [(box[0][0] + i, box[0][1] + j) for i in range(-1, 4) for j in range(-1, 4)]
-                    belts = sum(1 for t in ring if self.occ.get(t, {}).get("kind") in ("belt", "under"))
-                    cells = sum(1 for t in ring if self.occ.get(t, {}).get("kind") == "panel")
-                    if belts:
-                        continue  # a panel against the loop would block its bulges and collectors
-                    boxes.append((self.rng.uniform(0, 3) - cells, box))
+        floor = list(self.floor)
+        for p in self.rng.sample(floor, min(60, len(floor))):
+            x, y = p[0] + self.rng.randint(-4, 2), p[1] + self.rng.randint(-4, 2)
+            box = [(x + i, y + j) for i in range(3) for j in range(3)]
+            if not all(self.free(t) for t in box):
+                continue
+            ring = [(x + i, y + j) for i in range(-1, 4) for j in range(-1, 4)]
+            belts = sum(1 for t in ring if self.occ.get(t, {}).get("kind") in ("belt", "under"))
+            edge = sum(1 for i in range(-3, 6) for j in range(-3, 6) if (x + i, y + j) in self.exterior)
+            if belts:
+                continue  # a panel against the loop blocks its bulges, machines and collectors
+            boxes.append((self.rng.uniform(0, 6) + 0.3 * edge, box))
         if not boxes:
             self.counts["no_panel_site"] += 1
-            self.room_wanted += 2
             return False
         _, box = min(boxes, key=lambda b: b[0])
+        if self.opts.cost:
+            self.stock -= PANEL_COST
         pid = self.new_id()
         self.op("e", pid, "solar-panel", box[0][0] + 1.5, box[0][1] + 1.5, N)
         for t in box:
@@ -188,20 +319,16 @@ class Platform(Colony):
         return dist
 
     def place_drill(self, loop, item):
-        """A collector on this loop, else on one of its islands, else a new island out towards open sky."""
-        islands = [i for i, p in self.parent.items() if p is loop]
-        feeding = [m for m in self.machines.values() if m.name == COLLECTOR and m.item == item and (m.loop is loop or m.loop in islands)]
-        if feeding and not self.ready(("col", id(loop), item), 1200):
-            return True
-        if self.collector_on(loop, item):
-            return True
-        for isl in islands:
-            if self.collector_on(isl, item):
-                self.bridge(isl, loop, item)
-                return True
-        return self.opts.islands > 0 and len(self.parent) < self.opts.islands and self.ready(("sprout", id(loop)), 2400) and self.sprout(loop, item)
+        if self.opts.cost and self.stock < MACHINE_COST:
+            self.counts["cant_afford"] += 1
+            return False
+        if not self.collector(loop, item):
+            return False
+        if self.opts.cost:
+            self.stock -= MACHINE_COST
+        return True
 
-    def collector_on(self, loop, item):
+    def collector(self, loop, item):
         """A collector facing out from the loop: its back on the floor, its front and arm's reach over space."""
         mine = [m.center for m in self.machines.values() if m.name == COLLECTOR and m.item == item]
         tiles = [t for t in self.loop_tiles(loop.start) if self.plain(t)]
@@ -256,76 +383,6 @@ class Platform(Colony):
                 self.kill(m)
                 self.counts["boxed"] += 1
 
-    # ---- islands
-    def sprout(self, parent, item):
-        """A small loop of its own four tiles off a straight run, out towards open sky. Only a long
-        inserter crosses the gap, so unless something else is built there it goes back to space."""
-        field = self.field(item)
-        tiles = [t for t in self.loop_tiles(parent.start) if self.plain(t)]
-        best = None
-        for t in self.rng.sample(tiles, min(120, len(tiles))):
-            f = VEC[self.occ[t]["dir"]]
-            run_ = [add(t, f, k) for k in range(6)]
-            if not all(self.plain(q) and self.occ[q]["loop"] is parent and self.occ[q]["dir"] == self.occ[t]["dir"] for q in run_):
-                continue
-            if any(self.nxt[a] != b for a, b in zip(run_, run_[1:])):
-                continue
-            for n in ((-f[1], f[0]), (f[1], -f[0])):
-                rect = [add(q, n, j) for q in run_ for j in range(4, 8)]
-                if not all(self.free(q) for q in rect) or not any(self.free(add(q, n, 2)) for q in run_):
-                    continue
-                score = field.get(add(run_[3], n, 6), 1e6) + self.rng.uniform(0, 4)
-                if best is None or score < best[0]:
-                    best = (score, run_, n)
-        if best is None:
-            self.counts["no_sprout"] += 1
-            return False
-        _, run_, n = best
-        near = [add(q, n, 4) for q in run_]
-        far = [add(q, n, 7) for q in run_]
-        ring = near + [add(run_[-1], n, 5), add(run_[-1], n, 6)] + far[::-1] + [add(run_[0], n, 6), add(run_[0], n, 5)]
-        isl = Loop(None, ring[0])
-        for i, t in enumerate(ring):
-            nxt = ring[(i + 1) % len(ring)]
-            bid = self.put_belt(t, DIR[(nxt[0] - t[0], nxt[1] - t[1])], isl)
-            isl.reader = isl.reader or bid
-        self.link(ring + ring[:1])
-        isl.length = len(ring)
-        self.op("r", isl.reader)
-        self.attached[ring[0]] += 1
-        self.loops.append(isl)
-        self.parent[isl] = parent
-        self.counts["island"] += 1
-        if self.collector_on(isl, item):
-            self.bridge(isl, parent, item)
-        return True
-
-    def bridge(self, isl, parent, item):
-        """A long inserter from the island's near side across the gap onto the parent loop, running
-        while the parent holds little of this item. Long inserters take no filter."""
-        if any(b["item"] == item and b["from"] is isl for b in self.bridges):
-            return True
-        for a in self.loop_tiles(isl.start):
-            if not self.plain(a):
-                continue
-            for v in VEC.values():
-                ins, b = add(a, v, 2), add(a, v, 4)
-                c = self.occ.get(b)
-                if not (self.free(ins) and c and c["kind"] == "belt" and c["loop"] is parent):
-                    continue
-                iid = self.new_id()
-                self.op("i", iid, ins[0] + 0.5, ins[1] + 0.5, DIR[(-v[0], -v[1])], None, "long-handed-inserter")
-                self.occ[ins] = {"kind": "inserter", "id": iid}
-                self.attached[a] += 1
-                self.attached[b] += 1
-                self.op("w", parent.reader, iid)
-                self.op("g", iid, item, self.quota(parent, item))
-                self.bridges.append({"id": iid, "item": item, "from": isl, "to": parent, "tile": ins})
-                self.counts["bridge"] += 1
-                return True
-        self.counts["no_bridge"] += 1
-        return False
-
     # ---- machines
     def machine_op(self, m, v, along):
         x0, y0 = m.corner
@@ -344,11 +401,28 @@ class Platform(Colony):
     def inserter(self, filt):
         return "fast-inserter" if filt else "inserter"
 
-    def bud(self, loop, item):
-        return self.place_sink(loop) if item is None else super().bud(loop, item)
+    def afford(self, n):
+        """With --cost, building waits for plates in the hub."""
+        if self.opts.cost and self.stock < n:
+            self.counts["cant_afford"] += 1
+            return False
+        if self.opts.cost:
+            self.stock -= n
+        return True
 
-    def place_sink(self, loop):
-        """An inserter from the loop into the hub, taking only science."""
+    def bud(self, loop, item):
+        if item is None:
+            return self.place_sink(loop)
+        if not self.afford(MACHINE_COST):
+            return False
+        if super().bud(loop, item):
+            return True
+        if self.opts.cost:
+            self.stock += MACHINE_COST
+        return False
+
+    def place_sink(self, loop, item=PACK):
+        """An inserter from the loop into the hub, taking only science, or with --cost only spare plates."""
         tiles = [t for t in self.loop_tiles(loop.start) if self.plain(t)]
         self.rng.shuffle(tiles)
         for t in tiles:
@@ -356,7 +430,12 @@ class Platform(Colony):
                 i1 = add(t, v)
                 if self.free(i1) and self.occ.get(add(t, v, 2), {}).get("kind") == "hub":
                     m = Machine(self.new_id(), SINK, i1, None, 0)
-                    self.op("i", m.id, i1[0] + 0.5, i1[1] + 0.5, DIR[(-v[0], -v[1])], PACK, self.inserter(PACK))
+                    self.op("i", m.id, i1[0] + 0.5, i1[1] + 0.5, DIR[(-v[0], -v[1])], item, self.inserter(item))
+                    if item != PACK:
+                        # only what the loop can spare
+                        self.op("w", loop.reader, m.id)
+                        self.op("g", m.id, item, self.quota(loop, item) // 2, ">")
+                        m.stocks = item
                     self.occ[i1] = {"kind": "inserter", "id": m.id}
                     m.inserters.append((i1, m.id))
                     m.touches.append(t)
@@ -367,6 +446,13 @@ class Platform(Colony):
                     self.counts[SINK] += 1
                     return True
         return False
+
+    def needs(self, loop):
+        """With --cost, a low building stock makes plates short too, so furnaces and their supply grow."""
+        short = super().needs(loop)
+        if self.opts.cost and self.stock < 100 and loop.counts.get("iron-plate", 0) < self.quota(loop, "iron-plate") / 2:
+            short.add("iron-plate")
+        return short
 
     def grow_labs(self, loop):
         """Science makers instead of labs: a first one, then more while they all keep busy."""
@@ -380,7 +466,9 @@ class Platform(Colony):
         busy = all(m.share({"working"}) > 0.7 for m in makers)
         if busy and len(makers) < self.opts.max_asm and self.ready(("asm", id(loop)), 3600):
             self.bud(loop, PACK)
-        sinks = [m for m in self.labs if m.loop is loop]
+        if self.opts.cost and not any(getattr(m, "stocks", None) for m in self.labs) and self.ready("plate-sink", 600):
+            self.place_sink(loop, "iron-plate")
+        sinks = [m for m in self.labs if m.loop is loop and not getattr(m, "stocks", None)]
         if loop.counts.get(PACK, 0) > 20 and len(sinks) < self.opts.max_sinks and self.ready(("sink", id(loop)), 1800):
             self.place_sink(loop)
 
@@ -403,7 +491,7 @@ class Platform(Colony):
                     self.attached[t] += 1
                     self.op("w", loop.reader, iid)
                     self.op("g", iid, item, int(1.5 * self.quota(loop, item)), ">")
-                    self.tosses[(id(loop), item)] = {"id": iid, "tile": i1}
+                    self.tosses[(id(loop), item)] = {"id": iid, "tile": i1, "drop": drop, "belt": t}
                     self.counts["toss"] += 1
                     return True
         return False
@@ -442,6 +530,19 @@ class Platform(Colony):
         self.sync_floor()
 
     def think(self, state):
+        if self.opts.cost:
+            self.opts.income = 0
+            have = state.get("hub_plates", 0)
+            if have:
+                self.op("pay", "iron-plate", have)
+                self.stock += have
+                self.counts["plates_in"] += have
+            # stock up only while low, so plates aren't hoarded away from science
+            want = self.stock < self.opts.stock_target
+            for m in self.labs:
+                if getattr(m, "stocks", None) and getattr(m, "stocking", True) != want:
+                    m.stocking = want
+                    self.op("g", m.id, "iron-plate", self.quota(m.loop, "iron-plate") // 2 if want else 10 ** 9, ">")
         super().think(state)
         for loop in self.loops:
             if self.rng.random() < 0.05:
@@ -451,10 +552,33 @@ class Platform(Colony):
             self.retire_boxed()
         self.after()
 
+    def floor_shape(self):
+        """Pieces of floor and enclosed holes, from the game's own tiles: should be 1 and 0."""
+        f = self.r.call(c="floor")["floor"]
+        floor = {(int(f[i]), int(f[i + 1])) for i in range(0, len(f), 2)}
+        pieces, seen = 0, set()
+        for t in floor:
+            if t in seen:
+                continue
+            pieces += 1
+            stack = [t]
+            seen.add(t)
+            while stack:
+                q = stack.pop()
+                for v in VEC.values():
+                    r = add(q, v)
+                    if r in floor and r not in seen:
+                        seen.add(r)
+                        stack.append(r)
+        out = self.outside(floor)
+        xs, ys = [t[0] for t in floor], [t[1] for t in floor]
+        holes = sum(1 for x in range(min(xs), max(xs) + 1) for y in range(min(ys), max(ys) + 1) if (x, y) not in floor and (x, y) not in out)
+        return {"pieces": pieces, "holes": holes, "game_floor": len(floor), "model_floor": len(self.floor)}
+
     def stats(self, state):
         s = super().stats(state)
         s.update(floor=len(self.floor), panels=len(self.panels), demand_kw=round(self.demand_kw()),
-                 tosses=len(self.tosses), islands=len(self.parent), bridges=len(self.bridges), hub=state.get("hub"))
+                 tosses=len(self.tosses), hub=state.get("hub"))
         return s
 
 
@@ -467,9 +591,13 @@ def main():
     ap.add_argument("--retract", type=int, default=1800, help="ticks an empty tile keeps its floor")
     ap.add_argument("--max-asm", type=int, default=40, help="most science assemblers per loop")
     ap.add_argument("--boxed", type=float, default=0.3, help="share of a collector's view built over before it goes")
-    ap.add_argument("--islands", type=int, default=6, help="most separate loops joined by long inserters")
+    ap.add_argument("--cost", type=float, default=0, help="plates per floor tile; also makes belts, machines and panels cost plates from the hub")
+    ap.add_argument("--stock-target", type=int, default=300, help="with --cost, plates kept in stock for building")
     ap.add_argument("--max-sinks", type=int, default=12, help="most inserters into the hub")
-    run(Platform, ap.parse_args())
+    args = ap.parse_args()
+    if args.cost and args.budget == ap.get_default("budget"):
+        args.budget = 800  # enough to build the first chain before plates come back
+    run(Platform, args)
 
 
 if __name__ == "__main__":

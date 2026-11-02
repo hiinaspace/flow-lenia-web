@@ -22,9 +22,11 @@ ap.add_argument("--until-minutes", type=float, default=None)
 ap.add_argument("--still", action="store_true", help="one frame at the end, for checking")
 ap.add_argument("--timeout", type=int, default=3000)
 ap.add_argument("--speed", type=float, default=16)
+ap.add_argument("--desktop", action="store_true", help="show the client window on the desktop instead of a private headless Weston")
 ap.add_argument("--close", type=float, nargs=2, metavar=("FROM", "TO"), help="game minutes: stay on the busiest patch, zoomed in")
 args = ap.parse_args()
 run = os.path.abspath(args.run)
+WESTON = os.environ.get("WESTON", os.path.expanduser("~/.cache/factorio-dev/weston/bin/weston"))
 factorio = os.environ.get("FACTORIO", os.path.expanduser("~/.cache/factorio-dev/factorio/bin/x64/factorio"))
 
 ops = [json.loads(line) for line in open(f"{run}/ops.jsonl")]
@@ -122,6 +124,25 @@ libs = subprocess.run("nix-shell -p libx11 libxext libxcursor libxinerama libxra
                       "--run 'echo $NIX_LDFLAGS'", shell=True, capture_output=True, text=True).stdout
 ld = ":".join(p[2:] for p in libs.split() if p.startswith("-L"))
 env = dict(os.environ, SDL_AUDIODRIVER="dummy", LD_LIBRARY_PATH=ld)
+weston = None
+if not args.desktop:
+    # A private headless Weston on the real GPU keeps the client's window off S's desktop.
+    if not os.path.exists(WESTON):
+        subprocess.run(["nix", "build", "nixpkgs#weston", "-o", os.path.dirname(os.path.dirname(WESTON))], check=True)
+    xdg = f"{run}/render/xdg"
+    os.makedirs(xdg, mode=0o700)
+    wenv = {k: v for k, v in env.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY")}
+    wenv["XDG_RUNTIME_DIR"] = xdg
+    weston = subprocess.Popen([WESTON, "--backend=headless", "--renderer=gl", "--socket=wayland-factorio", "--width=1280", "--height=720",
+                               "--idle-time=0"], env=wenv, stdout=open(f"{run}/render/weston.log", "w"), stderr=subprocess.STDOUT,
+                              stdin=subprocess.DEVNULL)
+    for _ in range(50):
+        if os.path.exists(f"{xdg}/wayland-factorio"):
+            break
+        time.sleep(0.2)
+    else:
+        raise SystemExit("headless weston did not start; see render/weston.log")
+    env = dict(wenv, WAYLAND_DISPLAY="wayland-factorio", SDL_VIDEODRIVER="wayland")
 log = open(f"{run}/render/client.log", "w")
 proc = subprocess.Popen(["flock", "-w", "600", "/tmp/sayu-gpu.lock", factorio, "-c", f"{run}/render/config.ini", "--mod-directory", mods,
                          "--load-game", f"{run}/start.zip", "--disable-audio", "--window-size", "1280x720"], env=env, stdout=log, stderr=log)
@@ -136,6 +157,9 @@ finally:
     subprocess.run(["pkill", "-P", str(proc.pid)])
     proc.terminate()
     proc.wait()
+    if weston:
+        weston.terminate()
+        weston.wait()
 pics = sorted(os.listdir(f"{output}/frames"))
 live = {d["tick"]: (d["made"], d["used"]) for d in stats_lines(f"{run}/stats.jsonl")}
 same = 0

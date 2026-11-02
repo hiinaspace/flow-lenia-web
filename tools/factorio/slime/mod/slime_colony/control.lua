@@ -72,6 +72,10 @@ function apply.tile(op)
   surf().set_tiles(t)
   return true
 end
+-- Building materials leave the hub.
+function apply.pay(op)
+  return storage.platform.hub.get_inventory(defines.inventory.hub_main).remove{name = op[2], count = op[3]} == op[3]
+end
 function apply.e(op) return place(op[2], {name = op[3], position = {op[4], op[5]}, direction = op[6]}, {0, 0}) end
 function apply.b(op) return place(op[2], {name = op[6] or "transport-belt", position = {op[3], op[4]}, direction = op[5]}, {0.5, 0.5}) end
 function apply.u(op) return place(op[2], {name = op[7] or "underground-belt", position = {op[3], op[4]}, direction = op[5], type = op[6]}, {0.5, 0.5}) end
@@ -390,7 +394,8 @@ function cmd.read(a)
   for _, t in pairs(f.technologies) do if t.researched then researched = researched + 1 end end
   out{tick = game.tick, machines = ms, peek = peek, loops = loops, gates = gates, made = st.get_input_count(pack()), used = delivered(st),
     research = f.current_research and f.current_research.name, progress = f.research_progress, researched = researched,
-    automation = f.technologies["automation"].researched, hub = storage.platform and storage.platform.hub.get_inventory(defines.inventory.hub_main).get_item_count() or 0, ground = s.count_entities_filtered{name = "item-on-ground"}, spat = storage.spat or 0}
+    automation = f.technologies["automation"].researched, hub = storage.platform and storage.platform.hub.get_inventory(defines.inventory.hub_main).get_item_count() or 0,
+    hub_plates = storage.platform and storage.platform.hub.get_inventory(defines.inventory.hub_main).get_item_count("iron-plate") or 0, ground = s.count_entities_filtered{name = "item-on-ground"}, spat = storage.spat or 0}
 end
 -- Does the game agree with the brain about every belt's existence and direction?
 function cmd.verify(a)
