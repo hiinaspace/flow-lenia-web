@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Run every variant on the same seeds, a few colonies at a time, each on its own server.
+
+    sweep.py <out dir> [--seeds 1-8] [--minutes 60] [--jobs 12] [--only a,b]
+"""
+import argparse
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+VARIANTS = {
+    "base": ("loops.py", []),
+    "nohop": ("loops.py", ["--hop", "0"]),
+    "still": ("loops.py", ["--writhe", "0"]),
+    "writhe": ("loops.py", ["--writhe", "0.5"]),
+    "immortal": ("loops.py", ["--die", "0"]),
+    "tunnel": ("loops.py", ["--tunnel", "3"]),
+    "align": ("loops.py", ["--align", "3"]),
+    "split": ("loops.py", ["--splitter", "3", "--align", "3"]),
+    "reverse": ("loops.py", ["--reverse", "1"]),
+    "pinch": ("loops.py", ["--pinch", "250"]),
+    "tier": ("loops.py", ["--tier", "1"]),
+    "chest": ("loops.py", ["--chest", "5"]),
+    "far": ("loops.py", ["--home-dist", "120", "--radius", "300"]),
+    "tight": ("loops.py", ["--budget", "100", "--income", "0.15"]),
+    "lean": ("loops.py", ["--fill", "0.2"]),
+    "calm": ("loops.py", ["--writhe", "0.5", "--calm", "1"]),
+    "hypha": ("brain.py", []),
+}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("out")
+    ap.add_argument("--seeds", default="1-8")
+    ap.add_argument("--minutes", type=float, default=60)
+    ap.add_argument("--jobs", type=int, default=12)
+    ap.add_argument("--only", default="")
+    args = ap.parse_args()
+    lo, hi = map(int, args.seeds.split("-"))
+    names = args.only.split(",") if args.only else list(VARIANTS)
+    queue = [(n, s) for s in range(lo, hi + 1) for n in names]
+    running, free = [], list(range(args.jobs))
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    while queue or running:
+        for job in list(running):
+            if job["proc"].poll() is not None:
+                subprocess.run(["kill", open(job["dir"] + "/server.pid").read().strip()], stderr=subprocess.DEVNULL)
+                running.remove(job)
+                free.append(job["slot"])
+                print(time.strftime("%H:%M"), "done", job["name"], job["seed"], "rc", job["proc"].returncode, flush=True)
+        while queue and free:
+            name, seed = queue.pop(0)
+            slot = free.pop()
+            run = os.path.join(os.path.abspath(args.out), name, str(seed))
+            if os.path.exists(run + "/brain.out") and "\"tick\"" in open(run + "/brain.out").read()[-4000:]:
+                free.append(slot)
+                continue  # finished in an earlier sweep
+            os.makedirs(run, exist_ok=True)
+            subprocess.run([HERE + "/run.sh", run, str(seed), str(20 + slot)], check=True)
+            time.sleep(4)
+            script, extra = VARIANTS[name]
+            cmd = [sys.executable, "-I", "-u", os.path.join(HERE, script), run, "--seed", str(seed), "--minutes", str(args.minutes),
+                   "--port", str(27015 + 20 + slot)] + extra
+            out = open(run + "/brain.out", "w")
+            proc = subprocess.Popen(["timeout", "2400"] + cmd, stdout=out, stderr=subprocess.STDOUT, env=env)
+            running.append({"proc": proc, "dir": run, "slot": slot, "name": name, "seed": seed})
+        time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()

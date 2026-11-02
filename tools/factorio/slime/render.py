@@ -92,8 +92,7 @@ if args.still:
 mods = f"{run}/render/mods"
 shutil.rmtree(f"{run}/render", ignore_errors=True)
 os.makedirs(f"{run}/render/data")
-shutil.copytree(f"{run}/mods", mods)
-shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "mod/slime_colony/control.lua"), f"{mods}/slime_colony/control.lua")
+shutil.copytree(f"{run}/mods", mods)  # the run's own copy of the mod, as it was when it ran
 lines = ["return {ops = {"]
 for rec in ops:
     if rec["tick"] <= end:

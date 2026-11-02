@@ -58,6 +58,7 @@ class Machine:
         self.gated = None  # the entity id whose output the circuit gates
         self.touches = []  # loop tiles this machine depends on
         self.history = collections.deque(maxlen=60)
+        self.gate_history = collections.deque(maxlen=120)
         self.born = 0
         self.loop = None
 
@@ -75,6 +76,8 @@ class Loop:
         self.gate_at = 0
         self.valve = None
         self.seeking = {}
+        self.readers = []  # extra readers, one per stretch once splitters cut the line
+        self.reader_on = True
 
 
 class Colony:
@@ -99,6 +102,7 @@ class Colony:
         self.room_wanted = 0
         self.last_used, self.last_used_at = 0, 0
         self.valves, self.chests = [], []
+        self.valve_tiles = set()
 
     def new_id(self):
         self.next_id += 1
@@ -197,7 +201,7 @@ class Colony:
         if flow not in DIR or flow[0] * n[0] + flow[1] * n[1] != 0:
             return False
         a1, b1 = add(a, n), add(b, n)
-        if not (self.free(a1) and self.free(b1)):
+        if not (self.free(a1) and self.free(b1)) or a in self.valve_tiles or b in self.valve_tiles:
             return False
         loop = self.occ[a]["loop"]
         self.turn(a, DIR[n])
@@ -217,21 +221,25 @@ class Colony:
                 return False
         return True
 
-    def hop(self, a, n, gap):
-        """A bulge that tunnels: both tracks go under whatever lies within the gap."""
+    def hop_ok(self, a, n, gap):
         b = self.nxt[a]
-        if not (self.plain(a) and self.plain(b)):
+        if not (self.plain(a) and self.plain(b)) or a in self.valve_tiles or b in self.valve_tiles:
             return False
         flow = (b[0] - a[0], b[1] - a[1])
         if flow not in DIR or flow[0] * n[0] + flow[1] * n[1] != 0:
             return False
+        ends = [add(a, n), add(a, n, gap + 2), add(a, n, gap + 3), add(b, n), add(b, n, gap + 2), add(b, n, gap + 3)]
+        return all(self.free(t) for t in ends) and self.under_clear(ends[0], n, gap + 2) and self.under_clear(ends[3], n, gap + 2)
+
+    def hop(self, a, n, gap):
+        """A bulge that tunnels: both tracks go under whatever lies within the gap."""
+        if not self.hop_ok(a, n, gap):
+            return False
+        b = self.nxt[a]
+        flow = (b[0] - a[0], b[1] - a[1])
         ai, ao, a2 = add(a, n), add(a, n, gap + 2), add(a, n, gap + 3)
         bo, bi, b2 = add(b, n), add(b, n, gap + 2), add(b, n, gap + 3)
-        if not all(self.free(t) for t in (ai, ao, a2, bo, bi, b2)):
-            return False
         loop = self.occ[a]["loop"]
-        if not (self.under_clear(ai, n, gap + 2) and self.under_clear(bo, n, gap + 2)):
-            return False
         back = (-n[0], -n[1])
         self.turn(a, DIR[n])
         self.put_under(ai, DIR[n], "input", loop)
@@ -241,7 +249,7 @@ class Colony:
         self.put_under(bi, DIR[back], "input", loop)
         self.put_under(bo, DIR[back], "output", loop)
         self.link([a, ai, ao, a2, b2, bi, bo, b])
-        loop.length += 6
+        loop.length += 6 + 2 * gap  # items ride the hidden span too
         self.counts["hop"] += 1
         return True
 
@@ -296,7 +304,6 @@ class Colony:
             self.put_under(ent, flow, "input", loop)
             self.put_under(ext, flow, "output", loop)
             self.link([run[0], ent, ext, run[n + 1]])
-            loop.length -= n - 2
             if loop.start in run[1:n + 1]:
                 loop.start = run[0]
             self.counts["tunnel"] += 1
@@ -307,10 +314,11 @@ class Colony:
     def align_bonus(self, a1, flow):
         """Lining up with a neighbouring belt running the same way: a bus starting to form."""
         bonus = 0
-        for v in VEC.values():
-            c = self.occ.get(add(a1, v))
-            if c and c.get("dir") == DIR.get(flow):
-                bonus += 1
+        for x in range(-2, 3):
+            for y in range(-2, 3):
+                c = self.occ.get((a1[0] + x, a1[1] + y))
+                if c and c.get("dir") == DIR.get(flow) and c.get("loop") is not None:
+                    bonus += 1
         return bonus
 
     def seek(self, loop, item):
@@ -326,7 +334,7 @@ class Colony:
         if loop.phase is None:
             loop.phase = [self.rng.uniform(0, 6.28) for _ in range(3)]
         p = loop.phase
-        best = None
+        options = []
         for a in tiles:
             b = self.nxt[a]
             if not (self.plain(a) and self.plain(b)):
@@ -336,25 +344,32 @@ class Colony:
                 continue
             for n in ((-flow[1], flow[0]), (flow[1], -flow[0])):
                 a1, b1 = add(a, n), add(b, n)
-                base = field.get(a1, 1e6) + field.get(b1, 1e6)
-                if self.free(a1) and self.free(b1):
-                    wob = 6 * math.sin(a1[0] / 11 + p[0]) * math.cos(a1[1] / 9 + p[1]) + 3 * math.sin((a1[0] + a1[1]) / 5 + p[2])
-                    score = base + wob + self.rng.gauss(0, self.opts.noise) - self.opts.align * self.align_bonus(a1, flow)
-                    if best is None or score < best[0]:
-                        best = (score, a, n, 0)
+                if not (self.free(a1) and self.free(b1)):
+                    continue
+                wob = 6 * math.sin(a1[0] / 11 + p[0]) * math.cos(a1[1] / 9 + p[1]) + 3 * math.sin((a1[0] + a1[1]) / 5 + p[2])
+                noise = self.rng.gauss(0, self.opts.noise)
+                if self.free(add(a, n, 2)) and self.free(add(b, n, 2)):
+                    base = field.get(a1, 1e6) + field.get(b1, 1e6)
+                    options.append((base + wob + noise - self.opts.align * self.align_bonus(a1, flow), a, n, 0))
                 elif self.opts.hop:
-                    gap = self.rng.randint(1, TIERS[loop.tier][2])
-                    far = add(a, n, gap + 3)
-                    score = field.get(far, 1e6) * 2 + 8 + self.rng.gauss(0, self.opts.noise)
-                    if best is None or score < best[0]:
-                        best = (score, a, n, gap)
-        if not best:
-            return False
-        _, a, n, gap = best
-        return self.hop(a, n, gap) if gap else self.bulge(a, n)
+                    # something lies just beyond: tunnel under it to the first gap that fits
+                    for gap in range(1, TIERS[loop.tier][2] + 1):
+                        if self.hop_ok(a, n, gap):
+                            far = add(a, n, gap + 3)
+                            options.append((2 * field.get(far, 1e6) + 2 * gap + 4 + wob + noise, a, n, gap))
+                            break
+        options.sort(key=lambda o: o[0])
+        for _, a, n, gap in options[:5]:
+            if (self.hop(a, n, gap) if gap else self.bulge(a, n)):
+                self.counts["seek_hop" if gap else "seek_bulge"] += 1
+                return True
+        self.counts["seek_blocked"] += 1
+        return False
 
     def writhe(self, loop):
         """With nothing urgent the loop keeps moving a little, like a live thing, always closed."""
+        if self.opts.calm and (self.last_used == 0 or self.tick - self.last_used_at > 18000):
+            return  # quiet until research flows, and whenever it stalls
         tiles = self.loop_tiles(loop.start)
         a = self.rng.choice(tiles)
         if self.rng.random() < 0.5 and self.stock > 40:
@@ -362,9 +377,10 @@ class Colony:
             flow = (b[0] - a[0], b[1] - a[1])
             if flow in DIR:
                 n = self.rng.choice(((-flow[1], flow[0]), (flow[1], -flow[0])))
-                self.bulge(a, n)
-        else:
-            self.unbulge(a)
+                if self.bulge(a, n):
+                    self.counts["writhe_bulge"] += 1
+        elif self.unbulge(a):
+            self.counts["writhe_unbulge"] += 1
 
     def shed(self, loop):
         """Short of belts: take back bulges nothing depends on."""
@@ -401,6 +417,7 @@ class Colony:
                 self.nxt[q], self.prv[np_] = np_, q
                 for t in (p, q, np_, nq):
                     self.attached[t] += 1  # the valve's four belts stay where they are
+                    self.valve_tiles.add(t)
                 self.split_off(loop, np_, p, q, np_, nq)
                 return True
         return False
@@ -408,20 +425,23 @@ class Colony:
     def split_off(self, old, start, p, q, np_, nq):
         part = self.loop_tiles(start)
         members = set(part)
-        reader_tile = next(t for t in part if self.plain(t) and self.occ[t]["id"] != old.reader)
-        new = Loop(self.occ[reader_tile]["id"], start)
+        old_reader_here = any(self.occ[t]["id"] == old.reader for t in part)
+        rest = self.loop_tiles(p if p not in members else q)
+        new = Loop(None, start)
         new.tier = old.tier
-        new.length = sum(1 for _ in part)
-        old.length -= new.length
-        if old.start in members:
-            old.start = next(t for t in self.loop_tiles(p) if t not in members)
+        old.start = rest[0]
+        # whichever half lost the old reader gets a new one
+        lacking, tiles = (old, rest) if old_reader_here else (new, part)
+        reader_tile = next(t for t in tiles if self.plain(t) and t not in self.valve_tiles)
+        if old_reader_here:
+            new.reader, old.reader = old.reader, self.occ[reader_tile]["id"]
+        else:
+            new.reader = self.occ[reader_tile]["id"]
         self.attached[reader_tile] += 1
-        self.op("r", new.reader)
+        self.op("r", lacking.reader)
         for t in part:
             self.occ[t]["loop"] = new
-        if self.occ_of_reader(old) in members:
-            # the old reader went with this half, so the two swap readers
-            new.reader, old.reader = old.reader, new.reader
+        old.length, new.length = self.path_length(rest), self.path_length(part)
         for m in self.machines.values():
             if m.loop is old and m.touches and m.touches[0] in members:
                 m.loop = new
@@ -432,11 +452,13 @@ class Colony:
         self.valves.append({"p": p, "q": q, "np": np_, "nq": nq, "a": old, "b": new, "open": False, "until": self.tick + 1800})
         self.counts["pinch"] += 1
 
-    def occ_of_reader(self, loop):
-        for t in self.loop_tiles(loop.start):
-            if self.occ[t]["id"] == loop.reader:
-                return t
-        return None
+    def path_length(self, tiles):
+        """Tiles an item travels round the loop, the hidden spans of undergrounds included."""
+        n = 0
+        for t in tiles:
+            u = self.nxt[t]
+            n += abs(u[0] - t[0]) + abs(u[1] - t[1])
+        return n
 
     def run_valves(self):
         """Opening a valve joins two loops for a few seconds; items cross, then it shuts."""
@@ -474,8 +496,26 @@ class Colony:
                 ca["kind"] = cb["kind"] = "splitter"
                 ca["id"] = cb["id"] = sid
                 self.counts["splitter"] += 1
+                self.reread(loop)
                 return True
         return False
+
+    def reread(self, loop):
+        """A splitter ends a belt line, so each stretch between splitters gets its own reader on the loop's wire."""
+        tiles = self.loop_tiles(loop.start)
+        starts = [self.nxt[t] for t in tiles if self.occ[t]["kind"] == "splitter" and self.plain(self.nxt[t])]
+        for t in starts:
+            rid = self.occ[t]["id"]
+            if rid in loop.readers:
+                continue
+            loop.readers.append(rid)
+            self.attached[t] += 1
+            self.op("r", rid)
+            self.op("w", loop.reader, rid)
+        if loop.reader_on and starts:
+            # the first reader's stretch now also starts at a splitter and is counted there
+            loop.reader_on = False
+            self.op("r0", loop.reader)
 
     def upgrade(self, loop):
         """A crowded loop goes up a belt tier, keeping its items. Longer undergrounds come with it."""
@@ -489,10 +529,6 @@ class Colony:
                 self.op("tier", c["id"], belt)
             elif c["kind"] == "under":
                 self.op("tier", c["id"], under)
-        self.op("r", loop.reader)
-        for m in self.machines.values():
-            if m.loop is loop and m.gated:
-                self.wire_gate(m, m.item, loop)
         self.counts["upgrade"] += 1
 
     def add_chest(self, loop):
@@ -582,7 +618,9 @@ class Colony:
         i1, i2 = add(t, v), add(u, v)
         back = (-v[0], -v[1])
         in_id = self.new_id()
-        self.op("i", in_id, i1[0] + 0.5, i1[1] + 0.5, DIR[back], None)
+        # a furnace picks its recipe from whatever ore arrives, so its inserter takes only the intended one
+        typed = RECIPE[item][1][0] if name == "slime-furnace" else None
+        self.op("i", in_id, i1[0] + 0.5, i1[1] + 0.5, DIR[back], typed)
         self.occ[i1] = {"kind": "inserter", "id": in_id}
         m.inserters.append((i1, in_id))
         m.touches.append(t)
@@ -645,8 +683,8 @@ class Colony:
         self.counts["died"] += 1
 
     # ---- demand
-    def makers(self, item):
-        return [m for m in self.machines.values() if m.item == item]
+    def makers(self, item, loop=None):
+        return [m for m in self.machines.values() if m.item == item and (loop is None or m.loop is loop)]
 
     def ready(self, key, ticks):
         if self.tick < self.cooldown.get(key, 0):
@@ -673,7 +711,7 @@ class Colony:
                 continue
             short = self.needs(loop)
             for item in sorted(short):
-                makers = self.makers(item)
+                makers = self.makers(item, loop)
                 if item.endswith("-ore"):
                     if makers and not self.ready(("ore", id(loop), item), 1800):
                         continue
@@ -683,7 +721,7 @@ class Colony:
                         self.seek(loop, item)
                     continue
                 busy = sum(m.share({"working"}) for m in makers) / max(1, len(makers))
-                if (not makers or busy > 0.7) and self.ready(("bud", item), 2700 if makers else 120):
+                if (not makers or busy > 0.7) and self.ready(("bud", id(loop), item), 2700 if makers else 120):
                     self.bud(loop, item)
             if self.tick > self.next_lab_at() and self.labs and all(m.share({"working"}) > 0.7 for m in self.labs):
                 if len(self.labs) < 12 and self.ready("lab", 7200):
@@ -802,8 +840,19 @@ class Colony:
         for mid, status, _ in state["machines"]:
             if mid in self.machines:
                 self.machines[mid].history.append(status)
+        gates = dict(state.get("gates") or [])
+        for m in self.machines.values():
+            if m.gated and m.gated != m.id:
+                m.gate_history.append(gates.get(m.gated) == "disabled_by_control_behavior")
+            elif m.gated:
+                m.gate_history.append(m.history[-1] == "disabled_by_control_behavior" if m.history else False)
         for loop in self.loops:
             loop.counts = state["loops"].get(str(loop.reader)) or {}
+        if state["used"] > self.last_used:
+            if self.last_used == 0:
+                self.counts["first_pack_tick"] = self.tick
+            self.last_used, self.last_used_at = state["used"], self.tick
+            self.counts["last_pack_tick"] = self.tick
         self.demand()
         self.run_valves()
         self.run_chests()
@@ -819,18 +868,38 @@ class Colony:
             self.reap()
 
     def reap(self):
-        """Machines whose output has stayed gated shut for a while die, unless they're the last of their kind."""
+        """Machines whose output gate has been shut for most of a minute die, unless they're the last maker on their loop."""
         for m in list(self.machines.values()):
             if self.tick - m.born < 14400 or m.name == "slime-lab" or len(m.history) < m.history.maxlen:
                 continue
-            overbuilt = m.share(BLOCKED) > 0.9 and len(self.makers(m.item)) > 1
+            shut = sum(m.gate_history) / max(1, len(m.gate_history))
+            overbuilt = len(m.gate_history) == m.gate_history.maxlen and shut > 0.9 and len(self.makers(m.item, m.loop)) > 1
             if overbuilt and self.rng.random() < 0.01:
                 self.kill(m)
 
-    def check(self):
-        """Every belt is on exactly one closed loop and points at the next tile."""
-        bad = []
+    def check_model(self):
+        """The brain's own model: every belt on exactly one closed loop, pointing at the next tile.
+        This says nothing about the game; verify_in_game does that."""
+        bad, seen = [], set()
         for loop in self.loops:
+            t, steps = loop.start, 0
+            while True:
+                if t in seen:
+                    bad.append((t, "shared"))
+                    break
+                seen.add(t)
+                t = self.nxt.get(t)
+                steps += 1
+                if t is None or steps > 100000:
+                    bad.append((loop.start, "open"))
+                    break
+                if t == loop.start:
+                    break
+        stray = [t for t, c in self.occ.items() if c["kind"] in ("belt", "under") and t not in seen]
+        bad += [(t, "stray") for t in stray[:5]]
+        for loop in self.loops:
+            if bad:
+                break
             for t in self.loop_tiles(loop.start):
                 n = self.nxt[t]
                 c = self.occ.get(t)
@@ -846,7 +915,8 @@ class Colony:
         return {"tick": state["tick"], "belts": sum(lp.length for lp in self.loops), "loops": len(self.loops), "machines": dict(by),
                 "status": dict(status), "made": state["made"], "used": state["used"], "research": state.get("research"),
                 "progress": state.get("progress"), "researched": state["researched"], "ground": state["ground"],
-                "stock": round(self.stock), "items": {str(lp.reader): lp.counts for lp in self.loops}, "counts": dict(self.counts)}
+                "stock": round(self.stock), "lengths": [lp.length for lp in self.loops], "valves": len(self.valves),
+                "items": {str(lp.reader): lp.counts for lp in self.loops}, "counts": dict(self.counts)}
 
 
 def main():
@@ -872,6 +942,7 @@ def main():
     ap.add_argument("--splitter", type=float, default=0, help="how often splitters join parallel belts")
     ap.add_argument("--tier", type=int, default=0, help="crowded loops upgrade to fast belts")
     ap.add_argument("--chest", type=float, default=0, help="how often one-stack buffer chests get added")
+    ap.add_argument("--calm", type=int, default=0, help="no writhing before the first pack or during stalls")
     ap.add_argument("--die", type=int, default=1, help="idle machines die")
     args = ap.parse_args()
     rng = random.Random(args.seed)
@@ -892,7 +963,8 @@ def main():
     tick, next_print = 0, 0
     while tick < end:
         c.flush_and_step(CYCLE)
-        state = r.call(c="read", readers=[lp.reader for lp in c.loops])
+        gates = [m.gated for m in c.machines.values() if m.gated and m.gated != m.id]
+        state = r.call(c="read", readers=[lp.reader for lp in c.loops], gates=gates)
         tick = state["tick"]
         c.think(state)
         if tick >= next_print:
@@ -905,7 +977,15 @@ def main():
     s = c.stats(state)
     stats.write(json.dumps(s) + "\n")
     print(json.dumps(s))
-    print("broken", c.check()[:6])
+    c.flush_and_step(2)
+    print("model broken", c.check_model()[:6])
+    # an open valve is meant to disagree with the model, so it isn't checked
+    belts = [[c.occ[t]["id"], c.occ[t]["dir"]] for lp in c.loops for t in c.loop_tiles(lp.start) if t not in c.valve_tiles]
+    bad = r.call(c="verify", belts=belts)
+    print("game broken", bad)
+    s["game_broken"] = bad.get("bad", -1)
+    with open(os.path.join(args.run, "stats.jsonl"), "a") as f:
+        f.write(json.dumps(s) + "\n")
 
 
 if __name__ == "__main__":

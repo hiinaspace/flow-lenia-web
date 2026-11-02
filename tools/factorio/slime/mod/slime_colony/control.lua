@@ -75,6 +75,10 @@ function apply.g(op)
   b.circuit_condition = {first_signal = {type = "item", name = op[3]}, comparator = "<", constant = op[4]}
   return true
 end
+function apply.r0(op)
+  storage.ents[op[2]].get_or_create_control_behavior().read_contents = false
+  return true
+end
 function apply.uw(op)
   local e = storage.ents[op[2]]
   if not (e and e.valid) then return false end
@@ -315,12 +319,29 @@ function cmd.read(a)
     end
     loops[tostring(id)] = c
   end
+  local gates = {}
+  for _, id in ipairs(a.gates or {}) do
+    local e = storage.ents[id]
+    if e and e.valid then gates[#gates + 1] = {id, status_name[e.status] or "?"} end
+  end
   local st = f.get_item_production_statistics(s)
   local researched = 0
   for _, t in pairs(f.technologies) do if t.researched then researched = researched + 1 end end
-  out{tick = game.tick, machines = ms, peek = peek, loops = loops, made = st.get_input_count(RED), used = st.get_output_count(RED),
+  out{tick = game.tick, machines = ms, peek = peek, loops = loops, gates = gates, made = st.get_input_count(RED), used = st.get_output_count(RED),
     research = f.current_research and f.current_research.name, progress = f.research_progress, researched = researched,
     automation = f.technologies["automation"].researched, ground = s.count_entities_filtered{name = "item-on-ground"}, spat = storage.spat or 0}
+end
+-- Does the game agree with the brain about every belt's existence and direction?
+function cmd.verify(a)
+  local bad, examples = 0, {}
+  for _, b in ipairs(a.belts) do
+    local e = storage.ents[b[1]]
+    if not (e and e.valid) or e.direction ~= b[2] then
+      bad = bad + 1
+      if #examples < 5 then examples[#examples + 1] = {b[1], e and e.valid and e.direction or -1, b[2]} end
+    end
+  end
+  out{bad = bad, examples = examples, checked = #a.belts}
 end
 commands.add_command("colony", "", function(c)
   local a = helpers.json_to_table(c.parameter or "{}") or {}
