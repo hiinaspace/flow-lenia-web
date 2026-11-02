@@ -16,7 +16,12 @@ for name in sorted(os.listdir(root)):
         path = os.path.join(root, name, seed, "stats.jsonl")
         if not os.path.exists(path):
             continue
-        stats = [json.loads(line) for line in open(path)]
+        stats = []
+        for line in open(path):
+            try:
+                stats.append(json.loads(line))
+            except ValueError:
+                pass  # older runs appended a final line through a second handle and could tear it
         last = stats[-1]
         if last["tick"] < 3600 * 59:
             runs.append(None)

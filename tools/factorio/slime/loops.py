@@ -984,8 +984,8 @@ def main():
     bad = r.call(c="verify", belts=belts)
     print("game broken", bad)
     s["game_broken"] = bad.get("bad", -1)
-    with open(os.path.join(args.run, "stats.jsonl"), "a") as f:
-        f.write(json.dumps(s) + "\n")
+    stats.write(json.dumps(s) + "\n")
+    stats.close()
 
 
 if __name__ == "__main__":
