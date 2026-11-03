@@ -24,6 +24,8 @@ RECIPE = {
     "iron-plate": (FURNACE, ["iron-ore"]),
     "copper-plate": (FURNACE, ["copper-ore"]),
 }
+KW = {ASM: 150, DRILL: 90, LAB: 60}
+INSERTER_KW, COAL_KJ = 13, 4000
 POLE_SUPPLY, POLE_WIRE = 2, 7.5  # small wooden pole: a 5 by 5 square, wires up to 7.5 tiles
 BURNERS = (FURNACE, BOILER)
 
@@ -227,6 +229,9 @@ class Steam(Colony):
         """Recipe shortages as usual, plus coal: a furnace or boiler running low makes coal short."""
         short = super().needs(loop)
         # a boiler burns a coal every couple of seconds at full load, so it asks early
+        if self.opts.coal_sizing and self.coal_supply() < 1.3 * self.coal_demand():
+            short.add("coal")  # like a player counting boilers against coal drills
+            self.counts["coal_sized_short"] += 1
         low = [m for m in self.machines.values() if m.loop is loop and m.name in BURNERS and "coal" not in getattr(m, "feeds", ())
                and 0 <= self.fuel.get(m.id, 0) < (25 if m.name == BOILER else 3)]
         if low and loop.counts.get("coal", 0) < max(3, loop.length / 40):
@@ -234,16 +239,40 @@ class Steam(Colony):
             self.counts["fuel_short"] += 1
         return short
 
+    def coal_demand(self):
+        """Coal per minute: the electric load through boilers, plus every stone furnace."""
+        kw = sum(KW.get(m.name, 0) for m in self.machines.values()) + INSERTER_KW * sum(
+            len(m.inserters) - len(getattr(m, "burner_inserters", ())) for m in self.machines.values())
+        furnaces = sum(1 for m in self.machines.values() if m.name == FURNACE)
+        return (kw + 90 * furnaces) * 60 / COAL_KJ
+
+    def coal_supply(self):
+        return 30 * sum(1 for m in self.machines.values() if m.name == DRILL and m.item == "coal")  # 0.5 a second each
+
+    def dark(self):
+        """Every boiler cold for its whole status history (30 s)."""
+        return bool(self.boilers) and all(len(b.history) == b.history.maxlen and all(s == "no_fuel" for s in b.history)
+                                          for b in self.boilers)
+
     def think(self, state):
         for mid, *_rest in state["machines"]:
             if len(_rest) >= 3:
                 self.fuel[mid] = _rest[2]
+        # C: a blacked-out colony stops growing, rather than spending its income on a corpse
+        self.frozen = bool(self.opts.stop_dark) and self.dark()
         super().think(state)
         for b in self.boilers:
-            if not b.inserters and not self.feed_boiler(b):
+            if not b.inserters and not self.feed_boiler(b) and not self.frozen:
                 loop = min(self.loops, key=lambda lp: min((self.field(BOILER).get(t, 1e6) for t in self.loop_tiles(lp.start)), default=1e6))
                 for _ in range(self.opts.seek_rate):
                     self.seek(loop, BOILER)
+        if self.opts.rescue and self.dark() and self.counts["rescue_coal"] + self.opts.rescue * len(self.boilers) <= self.opts.rescue_total:
+            if self.ready("rescue", 3600):
+                # B: an engineer hand-feeds the boilers so the electric coal drills can restart, from a limited pocket
+                for b in self.boilers:
+                    self.op("fuel", b.id, "coal", self.opts.rescue)
+                self.counts["rescue"] += 1
+                self.counts["rescue_coal"] += self.opts.rescue * len(self.boilers)
         electric = [m for m in self.machines.values() if m.name not in BURNERS and m.history]
         # low_power is a short supply; no_power is only a machine no pole reaches yet
         low = sum(1 for m in electric if m.history[-1] == "low_power") / max(1, len(electric))
@@ -273,6 +302,10 @@ def main():
     ap.add_argument("--water-radius", type=int, default=250, help="how far from home to look for shore")
     ap.add_argument("--start-coal", type=int, default=50, help="coal the first boiler starts with (a full fuel slot)")
     ap.add_argument("--max-plants", type=int, default=6)
+    ap.add_argument("--rescue", type=int, default=0, help="coal hand-fed to each boiler after 30 s with every boiler cold (0: never)")
+    ap.add_argument("--rescue-total", type=int, default=100, help="all the coal the engineer has to hand-feed, over the whole run")
+    ap.add_argument("--coal-sizing", type=int, default=0, help="add coal drills while supply is under 1.3 times estimated demand")
+    ap.add_argument("--stop-dark", type=int, default=0, help="no growth while every boiler is cold")
     run(Steam, ap.parse_args())
 
 

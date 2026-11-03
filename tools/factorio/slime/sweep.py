@@ -36,6 +36,12 @@ VARIANTS = {
     "steam-feed": ("steam.py", ["--dilute", "20", "--feeders", "1"]),
     "steam-feed-wobble": ("steam.py", ["--dilute", "20", "--feeders", "1", "--feeder-wobble", "3"]),
     "steam-feed-tier": ("steam.py", ["--dilute", "20", "--feeders", "1", "--tier", "1"]),
+    # sweep 2, stage 2: fixes from the stage-1 review, and their ablations
+    "void-feed-room": ("loops.py", ["--dilute", "20", "--feeders", "1", "--room-seek", "1"]),
+    "steam-fix": ("steam.py", ["--dilute", "20", "--coal-sizing", "1", "--stop-dark", "1", "--rescue", "10"]),
+    "steam-feed-fix": ("steam.py", ["--dilute", "20", "--feeders", "1", "--coal-sizing", "1", "--stop-dark", "1", "--rescue", "10"]),
+    "steam-feed-rescue": ("steam.py", ["--dilute", "20", "--feeders", "1", "--rescue", "10"]),
+    "steam-feed-size": ("steam.py", ["--dilute", "20", "--feeders", "1", "--coal-sizing", "1", "--stop-dark", "1"]),
 }
 
 
@@ -52,6 +58,7 @@ def main():
     names = args.only.split(",") if args.only else list(VARIANTS)
     queue = [(n, s) for s in range(lo, hi + 1) for n in names]
     running, free = [], list(range(args.jobs))
+    tries = {}
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     while queue or running:
         for job in list(running):
@@ -81,8 +88,11 @@ def main():
                     break
                 time.sleep(0.5)
             if "Starting RCON" not in log:
-                print(time.strftime("%H:%M"), "server failed", name, seed, flush=True)
-                free.append(slot)
+                print(time.strftime("%H:%M"), "server failed", name, seed, "slot", slot, flush=True)
+                tries[(name, seed)] = tries.get((name, seed), 0) + 1
+                if tries[(name, seed)] < 3:
+                    queue.append((name, seed))  # try again later, on another slot
+                free.insert(0, slot)  # this slot goes to the back of the line
                 continue
             script, extra = VARIANTS[name]
             cmd = [sys.executable, "-I", "-u", os.path.join(HERE, script), run, "--seed", str(seed), "--minutes", str(args.minutes),

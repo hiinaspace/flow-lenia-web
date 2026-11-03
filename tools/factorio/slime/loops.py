@@ -24,6 +24,7 @@ VEC = {N: (0, -1), E: (1, 0), S: (0, 1), W: (-1, 0)}
 DIR = {v: k for k, v in VEC.items()}
 CYCLE = 30
 PACK = "automation-science-pack"
+ROOM = "room"  # a pseudo-item: seeking it leads to open ground
 RECIPE = {
     PACK: ("slime-assembler", ["copper-plate", "iron-gear-wheel"]),
     "iron-gear-wheel": ("slime-assembler", ["iron-plate"]),
@@ -143,10 +144,16 @@ class Colony:
                 return out
 
     def field(self, item):
-        """Distance to free ore. Belts don't block it, since undergrounds and bulges get past them."""
+        """Distance to free ore. Belts don't block it, since undergrounds and bulges get past them.
+        ROOM leads to open ground: free tiles with a free 7 by 7 around them, near what's built."""
         if item in self.fields and self.tick - self.fields_at[item] < 600:
             return self.fields[item]
-        seeds = [t for t, o in self.ore.items() if o == item and t not in self.occ]
+        if item == ROOM:
+            xs, ys = [t[0] for t in self.occ], [t[1] for t in self.occ]
+            seeds = [(x, y) for x in range(min(xs) - 20, max(xs) + 21, 2) for y in range(min(ys) - 20, max(ys) + 21, 2)
+                     if all(self.free((x + i, y + j)) and (x + i, y + j) not in self.ore for i in range(-3, 4) for j in range(-3, 4))]
+        else:
+            seeds = [t for t, o in self.ore.items() if o == item and t not in self.occ]
         dist = {t: 0 for t in seeds}
         queue = collections.deque(seeds)
         r = self.opts.radius
@@ -337,6 +344,9 @@ class Colony:
 
     def seek(self, loop, item):
         """Push the loop's nearest edge towards ore."""
+        if getattr(self, "frozen", False):
+            self.counts["seek_frozen"] += 1
+            return False
         if self.stock < 8:
             self.counts["seek_waiting"] += 1
             self.shed(loop)
@@ -888,6 +898,7 @@ class Colony:
             self.op("i", pid, port[0] + 0.5, port[1] + 0.5, DIR[(start[0] - port[0], start[1] - port[1])], ore, kind)
             self.occ[port] = {"kind": "inserter", "id": pid}
             m.inserters.append((port, pid))
+            line["port_id"] = pid
             if kind == "burner-inserter":
                 m.burner_inserters = getattr(m, "burner_inserters", set()) | {pid}
                 self.op("fuel", pid, "coal", 5)
@@ -902,9 +913,15 @@ class Colony:
         if d:
             self.op("x", d.id)
             self.machines.pop(d.id, None)
+        pid = line.get("port_id")
+        if pid:
+            self.op("x", pid)
+            m = line["consumer"]
+            m.inserters = [(t, i) for t, i in m.inserters if i != pid]
         for t in line["tiles"]:
             c = self.occ.get(t)
-            if c and (c["kind"] == "line" or t == line["port"]):
+            # only what the line still holds: its tiles, and the port while its own inserter stands there
+            if c and (c["kind"] == "line" or (t == line["port"] and pid and c.get("id") == pid)):
                 self.occ.pop(t, None)
         self.lines.remove(line)
         self.counts["feeder_dropped"] += 1
@@ -993,7 +1010,11 @@ class Colony:
             self.grow_labs(loop)
             if self.room_wanted > 0 and self.stock > 12:
                 self.room_wanted -= 1
-                self.make_room(loop)
+                if not self.make_room(loop) and self.opts.room_seek:
+                    # hemmed in, by feeder lines say: tunnel out towards open ground like a seek for ore
+                    for _ in range(self.opts.seek_rate):
+                        if self.seek(loop, ROOM):
+                            self.counts["room_seek"] += 1
             if self.opts.writhe > 0 and self.rng.random() < self.opts.writhe:
                 self.writhe(loop)
             if self.opts.tunnel > 0 and self.rng.random() < 0.02 * self.opts.tunnel:
@@ -1034,8 +1055,7 @@ class Colony:
                 open_ground = sum(1 for x in range(-4, 5) for y in range(-4, 5) if self.free(add(a, (n[0] * 3 + x, n[1] * 3 + y))))
                 if self.free(add(a, n)) and self.free(add(b, n)) and (best is None or open_ground > best[0]):
                     best = (open_ground, a, n)
-        if best:
-            self.bulge(best[1], best[2])
+        return bool(best) and self.bulge(best[1], best[2])
 
     def reverse(self, loop):
         """The whole loop runs the other way. Belts keep their items, so everything sloshes back."""
@@ -1246,6 +1266,7 @@ def parser():
     ap.add_argument("--dilute", type=int, default=0, help="cycles a consumer starves with its item on the loop before that counts as short (0: never)")
     ap.add_argument("--feeders", type=int, default=0, help="furnaces grow single-item ore lines to drills of their own")
     ap.add_argument("--feeder-rate", type=int, default=2, help="line steps laid per cycle")
+    ap.add_argument("--room-seek", type=int, default=0, help="a loop with no room to bulge seeks open ground, tunnelling if it must")
     ap.add_argument("--feeder-wobble", type=float, default=1, help="how strongly lines bend to a noise field")
     ap.add_argument("--feeder-reach", type=float, default=70, help="how far a line may search from its furnace")
     return ap
