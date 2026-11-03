@@ -229,7 +229,10 @@ class Steam(Colony):
         """Recipe shortages as usual, plus coal: a furnace or boiler running low makes coal short."""
         short = super().needs(loop)
         # a boiler burns a coal every couple of seconds at full load, so it asks early
-        if self.opts.coal_sizing and self.coal_supply() < 1.3 * self.coal_demand():
+        # only once every boiler hangs off a loop: before that, coal seeking would spend the belts the
+        # loop needs to reach the water
+        fed = all(b.inserters for b in self.boilers)
+        if self.opts.coal_sizing and fed and self.coal_supply() < 1.3 * self.coal_demand():
             short.add("coal")  # like a player counting boilers against coal drills
             self.counts["coal_sized_short"] += 1
         low = [m for m in self.machines.values() if m.loop is loop and m.name in BURNERS and "coal" not in getattr(m, "feeds", ())

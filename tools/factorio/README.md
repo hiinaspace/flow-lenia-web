@@ -157,3 +157,56 @@ Engine rules learned on the way:
   compare runs. A server overwrites the save it started from when it exits; give it a copy.
 - Console commands run in the scenario, not the mod; `/colony {"c":"lua","src":...}` runs Lua with
   the colony's own storage.
+
+## Steam, coal and feeder lines (Nauvis)
+
+`slime/steam.py` runs the loop colony with vanilla early-game energy: stone furnaces burn coal
+brought by their ore inserter, and drills, assemblers, labs and inserters are electric. Power
+comes from steam plants (offshore pump, boiler, steam engine) on real shore, strung to machines
+by small wooden poles placed for coverage, each within wire reach of the grid. A boiler is fed
+coal by a burner inserter from a loop, so the first loop has to grow out to the water.
+
+Two changes to `loops.py`, both behind flags:
+
+- `--dilute N`: a consumer starving while its item is on the loop counts as short after N cycles.
+  Before this the brain read items in transit as supply, and colonies stalled with ore riding past
+  starved furnaces.
+- `--feeders 1`: a furnace that keeps starving grows a single-item, one-way belt back from a port
+  beside it to a drill of its own (in steam, boilers get coal lines too). The line is planned by a
+  tile-keyed search that bends to a noise field and tunnels up to 4 tiles under anything, then
+  laid a couple of steps a cycle from the furnace outward, sharing the loop's belt budget. Lines
+  whose drill mines out are taken back.
+
+Steam fixes, flags on `steam.py`: `--coal-sizing` adds coal drills while estimated supply is under
+1.3 times demand (a player counting boilers against drills); `--rescue N` hand-feeds cold
+boilers from a capped pocket (`--rescue-total`); `--stop-dark` stops growth during a blackout.
+`--room-seek` (loops) lets a loop fenced in by lines seek open ground.
+
+    slime/run.sh runs/factorio/slime/steam/a 1 0
+    python3 -I slime/steam.py runs/factorio/slime/steam/a --port 27015 --minutes 90 --dilute 20 --feeders 1 --coal-sizing 1 --stop-dark 1
+
+Sweep 2 (16 seeds × 90 min per cell, every belt checked against the game; tables in
+`runs/factorio/slime/sweep2b/{summary,paired}.md`, stage 1 in `runs/factorio/slime/sweep2/`):
+
+- The dilution fix is the big one: +488 packs over the old loop brain, better on 15 of 16 seeds.
+- Feeders tie the plain loop on packs (+48 median with room seeking) while all plates come through
+  lines, lines are about 60% of belt tiles, and ore on loops drops from 49% to 27% of their items
+  (to almost none in steam). Without room seeking, 5 of 16 seeds stalled: when lines work, the
+  loop stops seeking, and the lines fence it in.
+- Steam costs about 300 packs against void with feeders. Before the fixes, 2 of 16 steam-feed
+  seeds died in blackouts and 2 more nearly did; with coal sizing (gated on every boiler having a
+  loop), the stop, and a 100-coal pocket, all 16 lived, and the pocket was used on 2.
+- Fast belts, line wobble, and half or double the belt income moved nothing beyond noise.
+
+Engine rules learned on the way:
+
+- `can_place_entity` with the default script check passes offshore pumps on dry land; use
+  `build_check_type = manual` to get only spots that pump water. 2.1 has no `entity.fluidbox`;
+  `fluidbox_neighbours` lists what a fluidbox connects to.
+- A pump facing north k quarter turns works with the boiler at `rot((-0.5, 2), k)` turned to
+  `(12 + 4k) % 16` and the engine at `rot((-4, 2), k)` turned to `(4 + 4k) % 16`.
+- A boiler's fuel slot holds 50 coal, so inserting more fails. In 2.1 plain and burner inserters
+  take up to 5 filters.
+- Runs are fast now (a 90-minute colony in 3-6 min wall), so a sweep slot reused within seconds
+  hit the previous server still saving: `Host address is already in use`, and the new brain
+  drove the old game. `sweep.py` waits for the old server to exit and for RCON before starting.

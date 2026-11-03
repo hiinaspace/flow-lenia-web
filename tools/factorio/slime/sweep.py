@@ -42,6 +42,11 @@ VARIANTS = {
     "steam-feed-fix": ("steam.py", ["--dilute", "20", "--feeders", "1", "--coal-sizing", "1", "--stop-dark", "1", "--rescue", "10"]),
     "steam-feed-rescue": ("steam.py", ["--dilute", "20", "--feeders", "1", "--rescue", "10"]),
     "steam-feed-size": ("steam.py", ["--dilute", "20", "--feeders", "1", "--coal-sizing", "1", "--stop-dark", "1"]),
+    # the belt budget: S's balance between tidy and sprawling, on the fixed steam-feed colony
+    "steam-feed-fix-tidy": ("steam.py", ["--dilute", "20", "--feeders", "1", "--coal-sizing", "1", "--stop-dark", "1", "--rescue", "10",
+                                         "--income", "0.25"]),
+    "steam-feed-fix-sprawl": ("steam.py", ["--dilute", "20", "--feeders", "1", "--coal-sizing", "1", "--stop-dark", "1", "--rescue", "10",
+                                           "--income", "1.0"]),
 }
 
 
