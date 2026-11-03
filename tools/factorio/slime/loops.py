@@ -39,6 +39,12 @@ BLOCKED = {"full_output", "waiting_for_space_in_destination", "disabled_by_contr
 TIERS = [("transport-belt", "underground-belt", 4), ("fast-transport-belt", "fast-underground-belt", 6)]
 
 
+def entropy(counts):
+    """Bits of item mixing on a loop: 0 for one item, log2(kinds) when evenly mixed."""
+    total = sum(v for v in counts.values() if v > 0)
+    return -sum(v / total * math.log2(v / total) for v in counts.values() if v > 0) if total else 0.0
+
+
 def add(a, b, k=1):
     return (a[0] + b[0] * k, a[1] + b[1] * k)
 
@@ -83,7 +89,7 @@ class Colony:
     # what this colony makes, and from what; space.py swaps these for its own chain
     PACK, RECIPE, ORE_OF, ITEMS, SIZE = PACK, RECIPE, ORE_OF, ITEMS, SIZE
     RAW = {"iron-ore", "copper-ore"}
-    LAB, DRILL = "slime-lab", "slime-drill"
+    LAB, DRILL, ASSEMBLER, FURNACE = "slime-lab", "slime-drill", "slime-assembler", "slime-furnace"
 
     def __init__(self, rcon, rng, log, opts):
         self.r, self.rng, self.log, self.opts = rcon, rng, log, opts
@@ -107,6 +113,10 @@ class Colony:
         self.last_used, self.last_used_at = 0, 0
         self.valves, self.chests = [], []
         self.valve_tiles = set()
+        self.dilute = collections.Counter()  # (machine id, item) -> cycles starved with the item on the loop
+        self.lines = []
+        # feeders draw from their own stream, so a run where none is built matches one without them
+        self.frng = random.Random(opts.seed * 7919 + 1)
 
     def new_id(self):
         self.next_id += 1
@@ -221,7 +231,7 @@ class Colony:
         axis = v[0] != 0
         for k in range(-reach - 1, reach + 2):
             c = self.occ.get(add(t, v, k))
-            if c and c["kind"] == "under" and c["axis"] == axis:
+            if c and c.get("axis") == axis and (c["kind"] == "under" or c["kind"] == "line"):
                 return False
         return True
 
@@ -646,11 +656,11 @@ class Colony:
 
     def machine_op(self, m, v, along):
         size = self.SIZE[m.name]
-        self.op("m", m.id, m.name, m.corner[0] + size / 2, m.corner[1] + size / 2, N, m.item if m.name == "slime-assembler" else None)
+        self.op("m", m.id, m.name, m.corner[0] + size / 2, m.corner[1] + size / 2, N, m.item if m.name == self.ASSEMBLER else None)
 
     def typed(self, name, item):
         # a furnace picks its recipe from whatever ore arrives, so its inserter takes only the intended one
-        return self.RECIPE[item][1][0] if name == "slime-furnace" else None
+        return self.RECIPE[item][1][0] if name == self.FURNACE else None
 
     def inserter(self, filt):
         return "slime-inserter"
@@ -669,8 +679,8 @@ class Colony:
                 n = sum(1 for x in range(-2, 3) for y in range(-2, 3) if self.ore.get((c[0] + x, c[1] + y)) == item)
                 if n < 8:
                     continue
-                m = Machine(self.new_id(), "slime-drill", (c[0] - 1, c[1] - 1), item, 3)
-                self.op("m", m.id, "slime-drill", c[0] + 0.5, c[1] + 0.5, d, item)
+                m = Machine(self.new_id(), self.DRILL, (c[0] - 1, c[1] - 1), item, 3)
+                self.op("m", m.id, self.DRILL, c[0] + 0.5, c[1] + 0.5, d, item)
                 for q in m.tiles:
                     self.occ[q] = {"kind": "machine", "machine": m}
                 m.loop, m.born, m.gated = loop, self.tick, m.id
@@ -678,12 +688,223 @@ class Colony:
                 self.attached[t] += 1
                 self.wire_gate(m, item, loop)
                 self.machines[m.id] = m
-                self.counts["slime-drill"] += 1
+                self.counts[self.DRILL] += 1
                 return True
         return False
 
+    # ---- feeder lines: one item, one way, from a drill of its own to one furnace
+    def feed(self):
+        """Furnaces get their ore from a line grown out from them to a drill, not from the loop."""
+        for line in list(self.lines):
+            if not line["done"]:
+                self.grow_line(line)
+        for m, ore in self.feed_wants():
+            if ore in getattr(m, "feeds", ()) or getattr(m, "no_feeder", False) or not self.ready(("feeder", m.id), 1800):
+                continue
+            if self.plan_line(m, ore):
+                m.feeds = getattr(m, "feeds", set()) | {ore}
+            else:
+                m.feeder_fails = getattr(m, "feeder_fails", 0) + 1
+                if m.feeder_fails >= 3:
+                    m.no_feeder = True  # it takes its ore from the loop after all
+                    self.counts["feeder_gave_up"] += 1
+
+    def feed_wants(self):
+        """(consumer, item) pairs that should get a line: furnaces that keep starving for ore."""
+        return [(m, self.RECIPE[m.item][1][0]) for m in list(self.machines.values())
+                if m.name == self.FURNACE and m.item in self.RECIPE and self.tick - m.born >= 600 and m.share(STARVED) >= 0.5]
+
+    def port_inserter(self, m, item):
+        return self.inserter(item)
+
+    def drill_site(self, t, ore, avoid=()):
+        """A drill that would drop onto t: (corner, facing), or None."""
+        for d, v in VEC.items():
+            c = add(t, v, -2)
+            box = [(c[0] + x, c[1] + y) for x in (-1, 0, 1) for y in (-1, 0, 1)]
+            if not all(self.free(q) and q not in avoid for q in box):
+                continue
+            if sum(1 for x in range(-2, 3) for y in range(-2, 3) if self.ore.get((c[0] + x, c[1] + y)) == ore) >= 8:
+                return (c[0] - 1, c[1] - 1), d
+        return None
+
+    def plan_line(self, m, ore):
+        """Search from a free port beside the furnace out to a tile a drill could drop onto. Steps
+        wobble with a fixed noise field so lines curve, and may tunnel up to 4 tiles under anything."""
+        import heapq
+        field = self.field(ore)
+        best = None
+        for t in m.tiles:
+            for v in VEC.values():
+                p, e = add(t, v), add(t, v, 2)
+                if p in m.tiles or e in m.tiles or not (self.free(p) and self.free(e)):
+                    continue
+                score = field.get(e, 1e6) + self.frng.uniform(0, 3)
+                if best is None or score < best[0]:
+                    best = (score, p, e, v)
+        if best is None:
+            self.counts["feeder_no_port"] += 1
+            return False
+        _, port, start, w0 = best
+        phase = [self.frng.uniform(0, 6.28) for _ in range(2)]
+
+        def wobble(t):
+            return 0.8 * self.opts.feeder_wobble * (1 + math.sin(t[0] / 4 + phase[0]) * math.cos(t[1] / 5 + phase[1]))
+
+        # states: (tile, outward direction, must go straight); items will flow back along the path.
+        # Distances are kept per tile, so a line never crosses itself.
+        first = (start, w0, False)
+        dist, prev = {start: 0}, {first: None}
+        heap = [(field.get(start, 99), 0, 0, first)]
+        n, goal = 0, None
+        limit = self.opts.feeder_reach
+        while heap and n < 40000:
+            _, g, _, st = heapq.heappop(heap)
+            if g > dist.get(st[0], 1e9):
+                continue
+            n += 1
+            t, w, straight = st
+            if not straight and self.drill_site(t, ore):
+                goal = st
+                break
+            moves = []
+            for v in ([w] if straight else VEC.values()):
+                if v == (-w[0], -w[1]):
+                    continue
+                q = add(t, v)
+                if self.free(q) and math.dist(q, start) < limit:
+                    moves.append(((q, v, False), 1 + wobble(q) + (0.5 if v != w else 0), None))
+            if not straight:
+                for gap in range(1, 5):
+                    out, inn = add(t, w), add(t, w, gap + 2)
+                    over = [add(t, w, k) for k in range(2, gap + 2)]
+                    if not self.free(out) or any(self.free(q) for q in over) or not self.free(inn) or not self.free(add(inn, w)):
+                        continue
+                    if any(q in self.water for q in over) or not self.under_clear(out, w, gap + 2):
+                        continue
+                    moves.append(((inn, w, True), 3 + gap, out))
+                    break
+            for st2, cost, out in moves:
+                g2 = g + cost
+                if g2 < dist.get(st2[0], 1e9) and (out is None or out not in dist):
+                    dist[st2[0]], prev[st2] = g2, (st, out)
+                    if out is not None:
+                        dist[out] = g2  # the tunnel's exit is taken too
+                    heapq.heappush(heap, (g2 + field.get(st2[0], 99), g2, n, st2))
+        if goal is None:
+            self.counts["feeder_no_path"] += 1
+            return False
+        # walk back: steps from the furnace end outward, each ("b", tile, flow) or ("u", out, inn, flow)
+        chain, st = [], goal
+        while st is not None:
+            back = prev[st]
+            if back is None:
+                chain.append(("b", st[0], st[1]))
+                break
+            before, out = back
+            if out is not None:
+                chain.append(("u", out, st[0], st[1]))
+            else:
+                chain.append(("b", st[0], st[1]))
+            st = before
+        chain.reverse()
+        flat = [step[1] for step in chain] + [step[2] for step in chain if step[0] == "u"] + [port]
+        used = set(flat)
+        if len(used) != len(flat):
+            self.counts["feeder_self_cross"] += 1
+            return False
+        site = self.drill_site(goal[0], ore, used)
+        if site is None:
+            self.counts["feeder_drill_overlap"] += 1
+            return False
+        corner, facing = site
+        line = {"item": ore, "consumer": m, "port": port, "steps": chain, "built": 0, "done": False, "ids": [],
+                "drill": (corner, facing), "tiles": set()}
+        for step in chain:
+            for t in ([step[1]] if step[0] == "b" else [step[1], step[2]]):
+                self.occ[t] = {"kind": "line", "line": id(line)}
+                line["tiles"].add(t)
+        for x in range(3):
+            for y in range(3):
+                q = (corner[0] + x, corner[1] + y)
+                self.occ[q] = {"kind": "line", "line": id(line)}
+                line["tiles"].add(q)
+        self.occ[port] = {"kind": "line", "line": id(line)}
+        line["tiles"].add(port)
+        self.lines.append(line)
+        m.lines = getattr(m, "lines", []) + [line]
+        self.counts["feeder_planned"] += 1
+        self.counts["feeder_planned_tiles"] += len(chain)
+        return True
+
+    def grow_line(self, line):
+        """Lay a few more of the line's steps, from the furnace outward, then its drill and port."""
+        flow_of = lambda w: DIR[(-w[0], -w[1])]  # noqa: E731 - items run back towards the furnace
+        for _ in range(self.opts.feeder_rate):
+            if line["built"] < len(line["steps"]):
+                step = line["steps"][line["built"]]
+                if step[0] == "b":
+                    _, t, w = step
+                    bid = self.new_id()
+                    self.op("b", bid, t[0] + 0.5, t[1] + 0.5, flow_of(w), "transport-belt")
+                    self.occ[t].update(id=bid, dir=flow_of(w))
+                    line["ids"].append((t, bid, flow_of(w)))
+                else:
+                    _, out, inn, w = step
+                    oid, iid = self.new_id(), self.new_id()
+                    self.op("u", iid, inn[0] + 0.5, inn[1] + 0.5, flow_of(w), "input", "underground-belt")
+                    self.op("u", oid, out[0] + 0.5, out[1] + 0.5, flow_of(w), "output", "underground-belt")
+                    axis = w[0] != 0
+                    self.occ[inn].update(id=iid, dir=flow_of(w), axis=axis)
+                    self.occ[out].update(id=oid, dir=flow_of(w), axis=axis)
+                    line["ids"] += [(inn, iid, flow_of(w)), (out, oid, flow_of(w))]
+                self.stock -= 1
+                line["built"] += 1
+                continue
+            m, ore = line["consumer"], line["item"]
+            corner, facing = line["drill"]
+            d = Machine(self.new_id(), self.DRILL, corner, ore, 3)
+            self.op("m", d.id, self.DRILL, corner[0] + 1.5, corner[1] + 1.5, facing, ore)
+            for q in d.tiles:
+                self.occ[q] = {"kind": "line", "line": id(line), "machine": d}
+            d.born = self.tick
+            self.machines[d.id] = d
+            line["drill_machine"] = d
+            port, start = line["port"], line["steps"][0][1]
+            pid = self.new_id()
+            kind = self.port_inserter(m, ore)
+            self.op("i", pid, port[0] + 0.5, port[1] + 0.5, DIR[(start[0] - port[0], start[1] - port[1])], ore, kind)
+            self.occ[port] = {"kind": "inserter", "id": pid}
+            m.inserters.append((port, pid))
+            if kind == "burner-inserter":
+                m.burner_inserters = getattr(m, "burner_inserters", set()) | {pid}
+                self.op("fuel", pid, "coal", 5)
+            line["done"] = True
+            self.counts["feeder_done"] += 1
+            return
+
+    def drop_line(self, line):
+        for t, bid, _ in line["ids"]:
+            self.op("x", bid)
+        d = line.get("drill_machine")
+        if d:
+            self.op("x", d.id)
+            self.machines.pop(d.id, None)
+        for t in line["tiles"]:
+            c = self.occ.get(t)
+            if c and (c["kind"] == "line" or t == line["port"]):
+                self.occ.pop(t, None)
+        self.lines.remove(line)
+        self.counts["feeder_dropped"] += 1
+
+    def line_belts(self):
+        return [[bid, flow] for line in self.lines for _, bid, flow in line["ids"]]
+
     def kill(self, m):
         """A machine in a bad spot dies and leaves its contents on the ground."""
+        for line in getattr(m, "lines", []):
+            if line in self.lines:
+                self.drop_line(line)
         for t, iid in m.inserters:
             self.occ.pop(t, None)
             self.op("x", iid)
@@ -708,19 +929,37 @@ class Colony:
         return True
 
     def needs(self, loop):
-        """Items this loop's machines are hungry for and the belt doesn't hold."""
-        short = set()
+        """Items this loop's machines are hungry for and the belt doesn't hold.
+
+        A consumer starving while its item is on the loop is diluted: the item is there but too thin
+        to reach it. With --dilute N that counts as short after N cycles, so supply grows anyway."""
+        short, hit = set(), set()
         for m in self.machines.values():
             if m.loop is not loop or m.name == self.DRILL or m.share(STARVED) < 0.5 or self.tick - m.born < 600:
                 continue
             wanted = [self.PACK] if m.name == self.LAB else self.RECIPE[m.item][1]
             for item in wanted:
+                if item in getattr(m, "feeds", ()):
+                    continue  # a feeder line brings it, built or on its way
                 # on a long loop a few items in transit don't mean the machine will see one soon
                 if loop.counts.get(item, 0) < max(3, loop.length / 40):
                     short.add(item)
+                    continue
+                key = (m.id, item)
+                hit.add(key)
+                self.dilute[key] += 1
+                self.counts["diluted"] += 1
+                if self.opts.dilute and self.dilute[key] >= self.opts.dilute:
+                    short.add(item)
+                    self.counts["diluted_short"] += 1
+        for key in list(self.dilute):
+            if key not in hit:
+                del self.dilute[key]
         return short
 
     def demand(self):
+        if self.opts.feeders:
+            self.feed()
         for loop in self.loops:
             if not self.labs and self.bud(loop, None):
                 continue
@@ -728,7 +967,7 @@ class Colony:
             for item in sorted(short):
                 makers = self.makers(item, loop)
                 if item in self.RAW:
-                    if makers and not self.ready(("ore", id(loop), item), 1800):
+                    if makers and not self.ready(("ore", id(loop), item), self.raw_cooldown(item)):
                         continue
                     if self.place_drill(loop, item):
                         continue
@@ -838,10 +1077,16 @@ class Colony:
             hx, hy = mx - side * dy / size * self.opts.home_dist, my + side * dx / size * self.opts.home_dist
             home = (int(hx) - 5, int(hy) - 3)
             box = [(home[0] + x, home[1] + y) for x in range(-6, 18) for y in range(-6, 14)]
-            bad = sum(1 for t in box if not self.free(t) or t in self.ore)
+            bad = sum(1 for t in box if not self.free(t) or t in self.ore) + self.home_penalty(home)
             if best is None or bad < best[0]:
                 best = (bad, home)
         return best[1]
+
+    def raw_cooldown(self, item):
+        return 1800
+
+    def home_penalty(self, home):
+        return 0
 
     def flush_and_step(self, n):
         ops, self.pending = self.pending, []
@@ -866,7 +1111,7 @@ class Colony:
     def think(self, state):
         self.tick = state["tick"]
         self.stock += self.opts.income * CYCLE / 60
-        for mid, status, _ in state["machines"]:
+        for mid, status, *_ in state["machines"]:
             if mid in self.machines:
                 self.machines[mid].history.append(status)
         gates = dict(state.get("gates") or [])
@@ -899,7 +1144,7 @@ class Colony:
     def reap(self):
         """Machines whose output gate has been shut for most of a minute die, unless they're the last maker on their loop."""
         for m in list(self.machines.values()):
-            if self.tick - m.born < 14400 or m.name == self.LAB or len(m.history) < m.history.maxlen:
+            if self.tick - m.born < 14400 or m.name == self.LAB or len(m.history) < m.history.maxlen or getattr(m, "lines", None):
                 continue
             shut = sum(m.gate_history) / max(1, len(m.gate_history))
             overbuilt = len(m.gate_history) == m.gate_history.maxlen and shut > 0.9 and len(self.makers(m.item, m.loop)) > 1
@@ -940,12 +1185,14 @@ class Colony:
 
     def stats(self, state):
         by = collections.Counter(m.name for m in self.machines.values())
-        status = collections.Counter(s for _, s, _ in state["machines"])
+        status = collections.Counter(s for _, s, *_ in state["machines"])
         return {"tick": state["tick"], "belts": sum(lp.length for lp in self.loops), "loops": len(self.loops), "machines": dict(by),
                 "status": dict(status), "made": state["made"], "used": state["used"], "research": state.get("research"),
                 "progress": state.get("progress"), "researched": state["researched"], "ground": state["ground"],
                 "stock": round(self.stock), "lengths": [lp.length for lp in self.loops], "valves": len(self.valves),
-                "items": {str(lp.reader): lp.counts for lp in self.loops}, "counts": dict(self.counts)}
+                "items": {str(lp.reader): lp.counts for lp in self.loops}, "counts": dict(self.counts),
+                "line_tiles": sum(len(line["ids"]) for line in self.lines), "lines": len(self.lines),
+                "mix_bits": [round(entropy(lp.counts), 3) for lp in self.loops]}
 
 
 def parser():
@@ -973,6 +1220,11 @@ def parser():
     ap.add_argument("--chest", type=float, default=0, help="how often one-stack buffer chests get added")
     ap.add_argument("--calm", type=int, default=0, help="no writhing before the first pack or during stalls")
     ap.add_argument("--die", type=int, default=1, help="idle machines die")
+    ap.add_argument("--dilute", type=int, default=0, help="cycles a consumer starves with its item on the loop before that counts as short (0: never)")
+    ap.add_argument("--feeders", type=int, default=0, help="furnaces grow single-item ore lines to drills of their own")
+    ap.add_argument("--feeder-rate", type=int, default=2, help="line steps laid per cycle")
+    ap.add_argument("--feeder-wobble", type=float, default=1, help="how strongly lines bend to a noise field")
+    ap.add_argument("--feeder-reach", type=float, default=70, help="how far a line may search from its furnace")
     return ap
 
 
@@ -1007,6 +1259,7 @@ def run(cls, args):
     print("model broken", c.check_model()[:6])
     # an open valve is meant to disagree with the model, so it isn't checked
     belts = [[c.occ[t]["id"], c.occ[t]["dir"]] for lp in c.loops for t in c.loop_tiles(lp.start) if t not in c.valve_tiles]
+    belts += c.line_belts()
     bad = r.call(c="verify", belts=belts)
     print("game broken", bad)
     s["game_broken"] = bad.get("bad", -1)

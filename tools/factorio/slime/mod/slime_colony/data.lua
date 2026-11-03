@@ -24,3 +24,11 @@ chest.next_upgrade = nil
 chest.fast_replaceable_group = nil
 chest.placeable_by = {item = "wooden-chest", count = 1}
 data:extend{assembler, furnace, drill, lab, inserter, chest}
+-- The steam colony's drill: a vanilla electric drill that can be told which ore to mine.
+local drill_e = table.deepcopy(data.raw["mining-drill"]["electric-mining-drill"])
+drill_e.name = "slime-drill-e"
+drill_e.filter_count = 1
+drill_e.next_upgrade = nil
+drill_e.fast_replaceable_group = nil
+drill_e.placeable_by = {item = "electric-mining-drill", count = 1}
+data:extend{drill_e}

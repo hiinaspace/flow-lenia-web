@@ -72,6 +72,11 @@ function apply.tile(op)
   surf().set_tiles(t)
   return true
 end
+-- A starting load of fuel, so the first boiler runs until the colony brings coal.
+function apply.fuel(op)
+  local e = storage.ents[op[2]]
+  return e and e.valid and e.insert{name = op[3], count = op[4]} == op[4]
+end
 -- Building materials leave the hub.
 function apply.pay(op)
   return storage.platform.hub.get_inventory(defines.inventory.hub_main).remove{name = op[2], count = op[3]} == op[3]
@@ -132,7 +137,8 @@ function apply.i(op)
   if ok and op[6] then
     local e = storage.ents[op[2]]
     e.use_filters = true
-    e.set_filter(1, op[6])
+    local fs = type(op[6]) == "table" and op[6] or {op[6]}
+    for i, f in ipairs(fs) do e.set_filter(i, f) end
   end
   return ok
 end
@@ -347,6 +353,30 @@ function cmd.floor()
   local h = storage.platform.hub.bounding_box
   out{floor = t, hub = {math.floor(h.left_top.x + 0.5), math.floor(h.left_top.y + 0.5), math.floor(h.right_bottom.x + 0.5), math.floor(h.right_bottom.y + 0.5)}}
 end
+-- Where an offshore pump could go near a point: {x, y, k} with k quarter turns from north. Reads only.
+function cmd.shore(a)
+  local s, out, seen = surf(), {}, {}
+  local tiles = s.find_tiles_filtered{position = {a.x, a.y}, radius = a.r, name = {"water", "deepwater"}}
+  table.sort(tiles, function(p, q)
+    return (p.position.x - a.x) ^ 2 + (p.position.y - a.y) ^ 2 < (q.position.x - a.x) ^ 2 + (q.position.y - a.y) ^ 2
+  end)
+  for _, t in ipairs(tiles) do
+    for _, off in ipairs{{0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1}} do
+      local p = {t.position.x + 0.5 + off[1], t.position.y + 0.5 + off[2]}
+      for k = 0, 3 do
+        local key = p[1] .. "," .. p[2] .. "," .. k
+        -- the script check passes pumps on dry land; the player's check only allows real shore
+        if not seen[key] and s.can_place_entity{name = "offshore-pump", position = p, direction = k * 4, force = "player",
+            build_check_type = defines.build_check_type.manual} then
+          seen[key] = true
+          out[#out + 1] = {p[1], p[2], k}
+        end
+      end
+    end
+    if #out >= (a.n or 40) then break end
+  end
+  rcon.print(helpers.table_to_json({spots = out}))
+end
 function cmd.map(a)
   local s, r = surf(), a.r
   local water, ore = {}, {}
@@ -363,7 +393,9 @@ function cmd.read(a)
   local ms = {}
   for id, e in pairs(storage.machines) do
     if e.valid then
-      ms[#ms + 1] = {id, status_name[e.status] or "?", (e.type == "assembling-machine" or e.type == "furnace") and e.products_finished or 0}
+      local fuel = e.get_fuel_inventory()
+      ms[#ms + 1] = {id, status_name[e.status] or "?", (e.type == "assembling-machine" or e.type == "furnace") and e.products_finished or 0,
+        fuel and fuel.get_item_count() or -1}
     end
   end
   local peek = {}

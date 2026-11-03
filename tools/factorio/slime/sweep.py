@@ -28,6 +28,15 @@ VARIANTS = {
     "lean": ("loops.py", ["--fill", "0.2"]),
     "calm": ("loops.py", ["--writhe", "0.5", "--calm", "1"]),
     "hypha": ("brain.py", []),
+    # sweep 2 (Nauvis, after the space platform): the dilution fix, feeder lines, steam power
+    "void": ("loops.py", ["--dilute", "20"]),
+    "void-feed": ("loops.py", ["--dilute", "20", "--feeders", "1"]),
+    "void-feed-wobble": ("loops.py", ["--dilute", "20", "--feeders", "1", "--feeder-wobble", "3"]),
+    "steam": ("steam.py", ["--dilute", "20"]),
+    "steam-feed": ("steam.py", ["--dilute", "20", "--feeders", "1"]),
+    "steam-feed-wobble": ("steam.py", ["--dilute", "20", "--feeders", "1", "--feeder-wobble", "3"]),
+    "steam-feed-pinch": ("steam.py", ["--dilute", "20", "--feeders", "1", "--pinch", "250"]),
+    "steam-feed-tier": ("steam.py", ["--dilute", "20", "--feeders", "1", "--tier", "1"]),
 }
 
 
@@ -38,6 +47,7 @@ def main():
     ap.add_argument("--minutes", type=float, default=60)
     ap.add_argument("--jobs", type=int, default=12)
     ap.add_argument("--only", default="")
+    ap.add_argument("--extra", default="", help="flags added to every run, space separated")
     args = ap.parse_args()
     lo, hi = map(int, args.seeds.split("-"))
     names = args.only.split(",") if args.only else list(VARIANTS)
@@ -63,7 +73,7 @@ def main():
             time.sleep(4)
             script, extra = VARIANTS[name]
             cmd = [sys.executable, "-I", "-u", os.path.join(HERE, script), run, "--seed", str(seed), "--minutes", str(args.minutes),
-                   "--port", str(27015 + 20 + slot)] + extra
+                   "--port", str(27015 + 20 + slot)] + extra + args.extra.split()
             out = open(run + "/brain.out", "w")
             proc = subprocess.Popen(["timeout", "2400"] + cmd, stdout=out, stderr=subprocess.STDOUT, env=env)
             running.append({"proc": proc, "dir": run, "slot": slot, "name": name, "seed": seed})
