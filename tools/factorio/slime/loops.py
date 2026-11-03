@@ -1257,6 +1257,8 @@ def run(cls, args):
     log = open(os.path.join(args.run, "ops.jsonl"), "w")
     stats = open(os.path.join(args.run, "stats.jsonl"), "w")
     c = cls(r, rng, log, args)
+    if r.call(c="results")["tick"] > 600:
+        raise SystemExit("this server's game is already running; is another run on this port?")
     r.call(c="pause", v=True)
     r.call(c="speed", v=1000)
     c.begin()

@@ -56,7 +56,13 @@ def main():
     while queue or running:
         for job in list(running):
             if job["proc"].poll() is not None:
-                subprocess.run(["kill", open(job["dir"] + "/server.pid").read().strip()], stderr=subprocess.DEVNULL)
+                pid = open(job["dir"] + "/server.pid").read().strip()
+                subprocess.run(["kill", pid], stderr=subprocess.DEVNULL)
+                # the server saves on exit and holds its ports until it's gone; a slot is only free after that
+                for _ in range(600):
+                    if subprocess.run(["kill", "-0", pid], stderr=subprocess.DEVNULL).returncode != 0:
+                        break
+                    time.sleep(0.5)
                 running.remove(job)
                 free.append(job["slot"])
                 print(time.strftime("%H:%M"), "done", job["name"], job["seed"], "rc", job["proc"].returncode, flush=True)
@@ -69,7 +75,15 @@ def main():
                 continue  # finished in an earlier sweep
             os.makedirs(run, exist_ok=True)
             subprocess.run([HERE + "/run.sh", run, str(seed), str(20 + slot)], check=True)
-            time.sleep(4)
+            for _ in range(120):
+                log = open(run + "/server.log").read() if os.path.exists(run + "/server.log") else ""
+                if "Starting RCON" in log or "Goodbye" in log:
+                    break
+                time.sleep(0.5)
+            if "Starting RCON" not in log:
+                print(time.strftime("%H:%M"), "server failed", name, seed, flush=True)
+                free.append(slot)
+                continue
             script, extra = VARIANTS[name]
             cmd = [sys.executable, "-I", "-u", os.path.join(HERE, script), run, "--seed", str(seed), "--minutes", str(args.minutes),
                    "--port", str(27015 + 20 + slot)] + extra + args.extra.split()
