@@ -163,7 +163,7 @@ class Steam(Colony):
             m.born = self.tick
             self.machines[m.id] = m
             self.boilers.append(m)
-            self.op("fuel", m.id, "coal", self.opts.start_coal if len(self.boilers) == 1 else 20)
+            self.op("fuel", m.id, "coal", self.opts.start_coal)
             self.power_for(p["engine"])
             self.counts["plant"] += 1
             return True
@@ -247,7 +247,8 @@ class Steam(Colony):
         electric = [m for m in self.machines.values() if m.name not in BURNERS and m.history]
         # low_power is a short supply; no_power is only a machine no pole reaches yet
         low = sum(1 for m in electric if m.history[-1] == "low_power") / max(1, len(electric))
-        fuelled = all(self.fuel.get(b.id, 0) > 5 for b in self.boilers)
+        # a fed boiler hovers at a few coal; what matters is whether it is burning
+        fuelled = all(b.history and b.history[-1] != "no_fuel" for b in self.boilers)
         if low > 0.3 and fuelled and self.tick > 3600 and len(self.boilers) < self.opts.max_plants and self.ready("plant", 5400):
             self.add_plant(self.boilers[0].tiles[0] if self.boilers else self.home)
         self.wire_power()
@@ -269,7 +270,7 @@ class Steam(Colony):
 def main():
     ap = parser()
     ap.set_defaults(minutes=60)
-    ap.add_argument("--water-radius", type=int, default=150, help="how far from home to look for shore")
+    ap.add_argument("--water-radius", type=int, default=250, help="how far from home to look for shore")
     ap.add_argument("--start-coal", type=int, default=50, help="coal the first boiler starts with (a full fuel slot)")
     ap.add_argument("--max-plants", type=int, default=6)
     run(Steam, ap.parse_args())

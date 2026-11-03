@@ -698,6 +698,15 @@ class Colony:
         for line in list(self.lines):
             if not line["done"]:
                 self.grow_line(line)
+                continue
+            d = line.get("drill_machine")
+            if d and len(d.history) == d.history.maxlen and d.share({"no_minable_resources"}) > 0.5:
+                m = line["consumer"]
+                self.drop_line(line)  # mined out: the furnace looks for ore again
+                m.lines.remove(line)
+                m.feeds.discard(line["item"])
+                m.feeder_fails = 0
+                self.counts["feeder_mined_out"] += 1
         for m, ore in self.feed_wants():
             if ore in getattr(m, "feeds", ()) or getattr(m, "no_feeder", False) or not self.ready(("feeder", m.id), 1800):
                 continue
@@ -764,7 +773,7 @@ class Colony:
                 continue
             n += 1
             t, w, straight = st
-            if not straight and self.drill_site(t, ore):
+            if not straight and self.drill_site(t, ore, {add(t, w, -1), port}):
                 goal = st
                 break
             moves = []
@@ -772,7 +781,7 @@ class Colony:
                 if v == (-w[0], -w[1]):
                     continue
                 q = add(t, v)
-                if self.free(q) and math.dist(q, start) < limit:
+                if self.free(q) and q != port and math.dist(q, start) < limit:
                     moves.append(((q, v, False), 1 + wobble(q) + (0.5 if v != w else 0), None))
             if not straight:
                 for gap in range(1, 5):
@@ -786,10 +795,8 @@ class Colony:
                     break
             for st2, cost, out in moves:
                 g2 = g + cost
-                if g2 < dist.get(st2[0], 1e9) and (out is None or out not in dist):
+                if g2 < dist.get(st2[0], 1e9):
                     dist[st2[0]], prev[st2] = g2, (st, out)
-                    if out is not None:
-                        dist[out] = g2  # the tunnel's exit is taken too
                     heapq.heappush(heap, (g2 + field.get(st2[0], 99), g2, n, st2))
         if goal is None:
             self.counts["feeder_no_path"] += 1
@@ -823,6 +830,8 @@ class Colony:
         for step in chain:
             for t in ([step[1]] if step[0] == "b" else [step[1], step[2]]):
                 self.occ[t] = {"kind": "line", "line": id(line)}
+                if step[0] == "u":
+                    self.occ[t]["axis"] = step[3][0] != 0  # so other undergrounds keep clear before it's built
                 line["tiles"].add(t)
         for x in range(3):
             for y in range(3):
@@ -841,6 +850,9 @@ class Colony:
         """Lay a few more of the line's steps, from the furnace outward, then its drill and port."""
         flow_of = lambda w: DIR[(-w[0], -w[1])]  # noqa: E731 - items run back towards the furnace
         for _ in range(self.opts.feeder_rate):
+            if self.stock < 8:
+                self.counts["feeder_waiting"] += 1
+                return  # lines share the loop's belts, and wait for them the same way
             if line["built"] < len(line["steps"]):
                 step = line["steps"][line["built"]]
                 if step[0] == "b":
@@ -934,8 +946,11 @@ class Colony:
         A consumer starving while its item is on the loop is diluted: the item is there but too thin
         to reach it. With --dilute N that counts as short after N cycles, so supply grows anyway."""
         short, hit = set(), set()
+        mine = {m.id for m in self.machines.values() if m.loop is loop}
         for m in self.machines.values():
             if m.loop is not loop or m.name == self.DRILL or m.share(STARVED) < 0.5 or self.tick - m.born < 600:
+                continue
+            if m.name != self.LAB and m.item not in self.RECIPE:
                 continue
             wanted = [self.PACK] if m.name == self.LAB else self.RECIPE[m.item][1]
             for item in wanted:
@@ -953,13 +968,11 @@ class Colony:
                     short.add(item)
                     self.counts["diluted_short"] += 1
         for key in list(self.dilute):
-            if key not in hit:
+            if key[0] in mine and key not in hit:  # other loops keep their counts
                 del self.dilute[key]
         return short
 
     def demand(self):
-        if self.opts.feeders:
-            self.feed()
         for loop in self.loops:
             if not self.labs and self.bud(loop, None):
                 continue
@@ -1000,6 +1013,10 @@ class Colony:
         if self.tick > self.next_lab_at() and self.labs and all(m.share({"working"}) > 0.7 for m in self.labs):
             if len(self.labs) < 12 and self.ready("lab", 7200):
                 self.bud(loop, None)
+
+    def after_demand(self):
+        if self.opts.feeders:
+            self.feed()
 
     def next_lab_at(self):
         return len(self.labs) * 9000
@@ -1111,8 +1128,9 @@ class Colony:
     def think(self, state):
         self.tick = state["tick"]
         self.stock += self.opts.income * CYCLE / 60
-        for mid, status, *_ in state["machines"]:
+        for mid, status, made, *_ in state["machines"]:
             if mid in self.machines:
+                self.machines[mid].made = made
                 self.machines[mid].history.append(status)
         gates = dict(state.get("gates") or [])
         for m in self.machines.values():
@@ -1128,6 +1146,7 @@ class Colony:
             self.last_used, self.last_used_at = state["used"], self.tick
             self.counts["last_pack_tick"] = self.tick
         self.demand()
+        self.after_demand()
         self.run_valves()
         self.run_chests()
         if self.opts.splitter > 0 and self.counts["splitter"] < 60 and self.rng.random() < 0.02 * self.opts.splitter:
@@ -1192,7 +1211,11 @@ class Colony:
                 "stock": round(self.stock), "lengths": [lp.length for lp in self.loops], "valves": len(self.valves),
                 "items": {str(lp.reader): lp.counts for lp in self.loops}, "counts": dict(self.counts),
                 "line_tiles": sum(len(line["ids"]) for line in self.lines), "lines": len(self.lines),
-                "mix_bits": [round(entropy(lp.counts), 3) for lp in self.loops]}
+                "mix_bits": [round(entropy(lp.counts), 3) for lp in self.loops],
+                "plates_fed": sum(getattr(m, "made", 0) for m in self.machines.values() if m.name == self.FURNACE and getattr(m, "feeds", None)),
+                "plates_loop": sum(getattr(m, "made", 0) for m in self.machines.values() if m.name == self.FURNACE and not getattr(m, "feeds", None)),
+                "ore_on_loops": round(sum(lp.counts.get(o, 0) for lp in self.loops for o in ("iron-ore", "copper-ore"))
+                                      / max(1, sum(sum(lp.counts.values()) for lp in self.loops)), 3)}
 
 
 def parser():

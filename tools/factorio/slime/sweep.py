@@ -35,7 +35,6 @@ VARIANTS = {
     "steam": ("steam.py", ["--dilute", "20"]),
     "steam-feed": ("steam.py", ["--dilute", "20", "--feeders", "1"]),
     "steam-feed-wobble": ("steam.py", ["--dilute", "20", "--feeders", "1", "--feeder-wobble", "3"]),
-    "steam-feed-pinch": ("steam.py", ["--dilute", "20", "--feeders", "1", "--pinch", "250"]),
     "steam-feed-tier": ("steam.py", ["--dilute", "20", "--feeders", "1", "--tier", "1"]),
 }
 
