@@ -47,6 +47,11 @@ VARIANTS = {
                                          "--income", "0.25"]),
     "steam-feed-fix-sprawl": ("steam.py", ["--dilute", "20", "--feeders", "1", "--coal-sizing", "1", "--stop-dark", "1", "--rescue", "10",
                                            "--income", "1.0"]),
+    # sweep 3: a biter swarm builds the colony by hand (swarm.py), against the same brain with free belts
+    "swarm": ("swarm.py", []),
+    "swarm-nospore": ("swarm.py", ["--spores", "0"]),
+    "swarm-kit": ("swarm.py", ["--kit", "200"]),
+    "swarm-big": ("swarm.py", ["--biters", "10", "--biter-cap", "16"]),
 }
 
 

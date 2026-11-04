@@ -1,5 +1,6 @@
 -- Executes the brain's ops at fixed ticks, so a logged run replays exactly in the client.
 local replay_ok, replay = pcall(require, "replay")
+local swarm = require("swarm")
 local RED = "automation-science-pack"
 
 local function surf() return storage.surf or game.surfaces[1] end
@@ -18,8 +19,15 @@ local function place(id, spec, half)
   local p = spec.position
   clear{{p[1] - half[1], p[2] - half[2]}, {p[1] + half[1], p[2] + half[2]}}
   spec.force = "player"
+  if swarm.on() then
+    -- the swarm builds it later; the ghost holds its settings meanwhile
+    spec.inner_name, spec.name = spec.name, "entity-ghost"
+  end
   local e = surf().create_entity(spec)
-  if e then storage.ents[id] = e end
+  if e then
+    storage.ents[id] = e
+    if swarm.on() then swarm.ghost(id, e) end
+  end
   return e ~= nil
 end
 
@@ -38,7 +46,10 @@ local function spill_contents(e)
   end
 end
 
+local function kind(e) return e.name == "entity-ghost" and e.ghost_type or e.type end
+
 local apply = {}
+function apply.swarm(op) return swarm.start(op, surf()) end
 function apply.setup(op)
   local s, f = surf(), game.forces.player
   s.always_day = true
@@ -102,7 +113,7 @@ function apply.g(op)
   if not (e and e.valid) then return false end
   local b = e.get_or_create_control_behavior()
   -- by default a drill writes its ore patch onto the wire, which would close its own gate
-  if e.type == "mining-drill" then b.circuit_read_resources = false end
+  if kind(e) == "mining-drill" then b.circuit_read_resources = false end
   b.circuit_enable_disable = true
   b.circuit_condition = {first_signal = {type = "item", name = op[3]}, comparator = op[5] or "<", constant = op[4]}
   return true
@@ -147,8 +158,12 @@ function apply.m(op)
   local ok = place(op[2], {name = op[3], position = {op[4], op[5]}, direction = op[6]}, half)
   if ok then
     local e = storage.ents[op[2]]
-    if e.type == "mining-drill" or e.type == "asteroid-collector" then
+    if kind(e) == "mining-drill" or kind(e) == "asteroid-collector" then
       e.set_filter(1, op[7])
+    elseif kind(e) == "furnace" then
+      -- a furnace has no recipe to set; the swarm hand-feeds it the ore for this plate
+      storage.smelts = storage.smelts or {}
+      storage.smelts[op[2]] = op[7]
     elseif op[7] then
       e.set_recipe(op[7])
     end
@@ -161,7 +176,11 @@ function apply.sp(op)
   local old = storage.ents[op[3]]
   local items = {}
   if old and old.valid then
-    for i = 1, 2 do for _, c in pairs(old.get_transport_line(i).get_contents()) do items[#items + 1] = c end end
+    if swarm.is_ghost(old) then
+      swarm.cancel(op[3])
+    else
+      for i = 1, 2 do for _, c in pairs(old.get_transport_line(i).get_contents()) do items[#items + 1] = c end end
+    end
     old.destroy()
   end
   local ok = place(op[2], {name = "splitter", position = {op[4], op[5]}, direction = op[6]}, {1, 1})
@@ -178,6 +197,18 @@ end
 function apply.x(op)
   local e = storage.ents[op[2]]
   if not (e and e.valid) then return false end
+  if swarm.is_ghost(e) then
+    swarm.cancel(op[2])
+    storage.machines[op[2]] = nil
+    storage.ents[op[2]] = nil
+    return e.destroy()
+  end
+  if swarm.on() then
+    -- what the swarm paid for lies where it stood, for a biter to carry home
+    for _, it in pairs(e.prototype.items_to_place_this or {}) do
+      surf().spill_item_stack{position = e.position, stack = {name = it.name, count = it.count}, allow_belts = false}
+    end
+  end
   if e.type == "transport-belt" or e.type == "underground-belt" or e.type == "splitter" or e.type == "inserter" then
     spill_contents(e)
   else
@@ -224,19 +255,42 @@ end
 function apply.sp2(op)
   for _, id in pairs{op[3], op[4]} do
     local e = storage.ents[id]
-    if e and e.valid then spill_contents(e); e.destroy() end
+    if swarm.is_ghost(e) then swarm.cancel(id); e.destroy()
+    elseif e and e.valid then spill_contents(e); e.destroy() end
   end
   return place(op[2], {name = "splitter", position = {op[5], op[6]}, direction = op[7]}, {1, 1})
 end
 function apply.frames(op) storage.frames = op[2]; return true end
 
-local function run_ops(ops, out)
+-- Ops that need the real entity wait for the swarm to build it.
+local WAITS = {tier = true, fuel = true, spit = true}
+
+-- A turn of a built belt towards belts still to be built would open the loop. So with a swarm, the
+-- turns in a batch that leaves ghosts wait until that batch's ghosts are built.
+local TURNS = {d = true, rot = true}
+
+local function run_ops(ops, out, direct)
+  local group = swarm.on() and not direct and swarm.group_begin() or nil
   for i, op in ipairs(ops) do
-    local ok, res = pcall(apply[op[1]], op)
+    local ok, res
+    if group and (TURNS[op[1]] or op[1] == "x") then swarm.supersede(op[2]) end
+    local e = storage.ents[op[2]]
+    if group and TURNS[op[1]] and e and e.valid and not swarm.is_ghost(e) then
+      swarm.hold(group, op)
+      ok, res = true, true
+    elseif WAITS[op[1]] and swarm.on() and swarm.is_ghost(storage.ents[op[2]]) then
+      if op[1] ~= "spit" then swarm.defer(op[2], op) end
+      ok, res = true, op[1] ~= "spit"
+    else
+      ok, res = pcall(apply[op[1]], op)
+    end
     if not ok then log("op failed: " .. tostring(res)) end
     if out then out[i] = (ok and res) and 1 or 0 end
   end
+  if group then swarm.group_end(group) end
 end
+
+swarm.run = function(ops) run_ops(ops, nil, true) end
 
 local function shoot()
   local fr = storage.frames
@@ -330,6 +384,14 @@ script.on_event(defines.events.on_tick, function()
     run_ops(storage.queue, storage.results)
     storage.queue = {}
   end
+  if swarm.on() then
+    -- a swarm bug costs that tick's errands, not the run
+    local ok, err = pcall(swarm.tick)
+    if not ok then
+      storage.swarm.errors = (storage.swarm.errors or 0) + 1
+      if storage.swarm.errors < 20 then log("swarm error: " .. tostring(err)) end
+    end
+  end
   if game.tick % 60 == 0 then next_research() end
   if storage.platform and game.tick % 60 == 0 then
     local inv = storage.platform.hub.get_inventory(defines.inventory.hub_main)
@@ -393,8 +455,8 @@ function cmd.read(a)
   local ms = {}
   for id, e in pairs(storage.machines) do
     if e.valid then
-      local fuel = e.get_fuel_inventory()
-      ms[#ms + 1] = {id, status_name[e.status] or "?", (e.type == "assembling-machine" or e.type == "furnace") and e.products_finished or 0,
+      local fuel = e.name ~= "entity-ghost" and e.get_fuel_inventory()
+      ms[#ms + 1] = {id, e.name == "entity-ghost" and "ghost" or status_name[e.status] or "?", (e.type == "assembling-machine" or e.type == "furnace") and e.products_finished or 0,
         fuel and fuel.get_item_count() or -1}
     end
   end
@@ -402,7 +464,7 @@ function cmd.read(a)
   for _, id in ipairs(a.peek or {}) do
     local e = storage.ents[id]
     local c = {}
-    if e and e.valid and e.get_max_transport_line_index then
+    if e and e.valid and e.name ~= "entity-ghost" and e.get_max_transport_line_index then
       for i = 1, 2 do for _, it in pairs(e.get_transport_line(i).get_contents()) do c[it.name] = (c[it.name] or 0) + it.count end end
     end
     peek[#peek + 1] = {id, c}
@@ -411,7 +473,7 @@ function cmd.read(a)
   for _, id in ipairs(a.readers or {}) do
     local e = storage.ents[id]
     local c = {}
-    if e and e.valid then
+    if e and e.valid and e.name ~= "entity-ghost" then
       for _, sig in pairs(e.get_signals(defines.wire_connector_id.circuit_green) or {}) do c[sig.signal.name] = sig.count end
     end
     loops[tostring(id)] = c
@@ -419,7 +481,7 @@ function cmd.read(a)
   local gates = {}
   for _, id in ipairs(a.gates or {}) do
     local e = storage.ents[id]
-    if e and e.valid then gates[#gates + 1] = {id, status_name[e.status] or "?"} end
+    if e and e.valid then gates[#gates + 1] = {id, e.name == "entity-ghost" and "ghost" or status_name[e.status] or "?"} end
   end
   local st = f.get_item_production_statistics(s)
   local researched = 0
@@ -427,14 +489,19 @@ function cmd.read(a)
   out{tick = game.tick, machines = ms, peek = peek, loops = loops, gates = gates, made = st.get_input_count(pack()), used = delivered(st),
     research = f.current_research and f.current_research.name, progress = f.research_progress, researched = researched,
     automation = f.technologies["automation"].researched, hub = storage.platform and storage.platform.hub.get_inventory(defines.inventory.hub_main).get_item_count() or 0,
-    hub_plates = storage.platform and storage.platform.hub.get_inventory(defines.inventory.hub_main).get_item_count("iron-plate") or 0, ground = s.count_entities_filtered{name = "item-on-ground"}, spat = storage.spat or 0}
+    hub_plates = storage.platform and storage.platform.hub.get_inventory(defines.inventory.hub_main).get_item_count("iron-plate") or 0, ground = s.count_entities_filtered{name = "item-on-ground"}, spat = storage.spat or 0,
+    swarm = swarm.on() and swarm.read() or nil}
 end
 -- Does the game agree with the brain about every belt's existence and direction?
 function cmd.verify(a)
   local bad, examples = 0, {}
+  local held = swarm.on() and swarm.held() or {}
+  local waiting = 0
   for _, b in ipairs(a.belts) do
     local e = storage.ents[b[1]]
-    if not (e and e.valid) or e.direction ~= b[2] then
+    if held[b[1]] then
+      waiting = waiting + 1
+    elseif not (e and e.valid) or e.direction ~= b[2] then
       bad = bad + 1
       if #examples < 5 then examples[#examples + 1] = {b[1], e and e.valid and e.direction or -1, b[2]} end
     end
@@ -442,9 +509,14 @@ function cmd.verify(a)
   -- an underground with no partner is a break in the loop that directions alone don't show
   local unpaired = 0
   for _, e in pairs(storage.ents) do
-    if e.valid and e.type == "underground-belt" and not e.underground_belt_neighbour then unpaired = unpaired + 1 end
+    -- a partner still to be built doesn't count
+    if e.valid and e.type == "underground-belt" and not e.underground_belt_neighbour then
+      local p, ghost = e.position, false
+      for _, g in pairs(surf().find_entities_filtered{ghost_type = "underground-belt", position = p, radius = 12}) do ghost = true end
+      if not ghost then unpaired = unpaired + 1 end
+    end
   end
-  out{bad = bad + unpaired, unpaired = unpaired, examples = examples, checked = #a.belts}
+  out{bad = bad + unpaired, unpaired = unpaired, examples = examples, checked = #a.belts, waiting = waiting}
 end
 -- Debugging: run Lua inside the mod, where storage is the colony's own.
 function cmd.lua(a) assert(load(a.src))() end

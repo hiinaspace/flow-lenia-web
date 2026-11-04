@@ -32,3 +32,12 @@ drill_e.next_upgrade = nil
 drill_e.fast_replaceable_group = nil
 drill_e.placeable_by = {item = "electric-mining-drill", count = 1}
 data:extend{drill_e}
+-- The swarm's nest: a spawner that never spawns on its own. The swarm script makes its biters.
+local nest = table.deepcopy(data.raw["unit-spawner"]["biter-spawner"])
+nest.name = "slime-nest"
+nest.max_count_of_owned_units = 0
+nest.max_friends_around_to_spawn = 0
+nest.autoplace = nil
+data:extend{nest}
+-- The swarm pays for an assembler with the cheaper machine, since it can't make steel.
+data.raw["assembling-machine"]["slime-assembler"].placeable_by = {item = "assembling-machine-1", count = 1}

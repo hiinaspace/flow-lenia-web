@@ -666,7 +666,7 @@ class Colony:
 
     def machine_op(self, m, v, along):
         size = self.SIZE[m.name]
-        self.op("m", m.id, m.name, m.corner[0] + size / 2, m.corner[1] + size / 2, N, m.item if m.name == self.ASSEMBLER else None)
+        self.op("m", m.id, m.name, m.corner[0] + size / 2, m.corner[1] + size / 2, N, m.item if m.name in (self.ASSEMBLER, self.FURNACE) else None)
 
     def typed(self, name, item):
         # a furnace picks its recipe from whatever ore arrives, so its inserter takes only the intended one
