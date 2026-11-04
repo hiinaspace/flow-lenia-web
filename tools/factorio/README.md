@@ -210,3 +210,41 @@ Engine rules learned on the way:
 - Runs are fast now (a 90-minute colony in 3-6 min wall), so a sweep slot reused within seconds
   hit the previous server still saving: `Host address is already in use`, and the new brain
   drove the old game. `sweep.py` waits for the old server to exit and for RCON before starting.
+
+## Biter swarm (Nauvis, paid construction)
+
+`slime/swarm.py` runs the void loop colony (dilution, feeders, room seek) but nothing appears when
+the brain asks for it. With a swarm (mod: `swarm.lua`), every placement op leaves a ghost, and
+small biters on the player's force, from a nest that never spawns on its own, carry the item out
+and revive it. The nest hand-crafts from what they bring home: stone and ore dug by hand at the
+player's speed, ore hand-fed into furnaces and plates taken back out, and spills picked up off the
+ground (removing a built entity now spills it and its contents for them). A biter hand-feeds an
+assembler or lab only until an inserter serves it; furnaces stay theirs to feed for building
+plates, and from other furnaces they take only surplus. A biter that builds an assembler or lab
+becomes it, and the nest grows another every 20 s up to 8. The brain sees only ghost machines as
+starving, so it plans the whole first chain on ghosts, and stops growing while more than
+`--backlog` ghosts wait. Turns of built belts in a batch that leaves ghosts wait for those ghosts,
+so a bulge never opens the loop; a later turn or removal of the same belt replaces a waiting one.
+
+    slime/run.sh runs/factorio/slime/swarm0/a 1 0
+    python3 -I slime/swarm.py runs/factorio/slime/swarm0/a --port 27015 --minutes 60
+
+Sweep 3 (12 seeds × 60 min, all verified, tables in `runs/factorio/slime/sweep3/`): paying for
+everything by hand costs about two thirds of the output (median 332 packs vs 1,073 with free
+belts, worse on all 12 seeds) and the first pack comes at minute 25 instead of 5. Biters craft
+about 1,500 belts to keep 555, since writhing and dropped lines are now real work, and growth
+waits on the backlog over half the time; ground items go to zero. A 200-plate starting kit, no
+spores, a doubled swarm and no writhing all move nothing beyond noise. A deeper backlog (150)
+loses 200 packs, and one under the 28-ghost starting ring (25) never gets past it.
+
+Engine rules learned on the way:
+
+- Ghosts take recipes, filters, directions, control behaviour and wires, and `revive()` keeps them.
+  A biter on an assembler's footprint blocks its revive; on a belt's it doesn't.
+- Units on the player's force pathfind and obey `go_to_location` with `distraction = none`; a
+  vanilla spawner on that force still spawns on its own, and `LuaEntity.active` is read-only in
+  2.1, so the nest is a spawner copy with `max_count_of_owned_units = 0`.
+- Units ride belts, and a 3×3 machine's middle is out of reach, so "there" has to be a stall
+  check with a reach of a few tiles, not arrival on a tile (teleports went from thousands to ~10).
+- 2.1 has no `furnace_source`/`furnace_result` inventories: furnaces use `crafter_input` and
+  `crafter_output` like assemblers.

@@ -52,6 +52,9 @@ VARIANTS = {
     "swarm-nospore": ("swarm.py", ["--spores", "0"]),
     "swarm-kit": ("swarm.py", ["--kit", "200"]),
     "swarm-big": ("swarm.py", ["--biters", "10", "--biter-cap", "16"]),
+    "swarm-still": ("swarm.py", ["--writhe", "0"]),
+    "swarm-deep": ("swarm.py", ["--backlog", "150"]),
+    "swarm-shallow": ("swarm.py", ["--backlog", "25"]),
 }
 
 
