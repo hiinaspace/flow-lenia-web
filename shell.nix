@@ -1,4 +1,4 @@
-# NixOS dev shell (used on sayu): `nix-shell --run 'cargo test --release -p sim'`.
+# NixOS dev shell: `nix-shell --run 'cargo test --release -p sim'`.
 # wgpu dlopens libvulkan and the windowing libs at runtime, so they go on
 # LD_LIBRARY_PATH; GPU drivers come from /run/opengl-driver.
 { pkgs ? import <nixpkgs> { } }:

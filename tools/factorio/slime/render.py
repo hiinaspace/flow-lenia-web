@@ -144,7 +144,7 @@ if not args.desktop:
         raise SystemExit("headless weston did not start; see render/weston.log")
     env = dict(wenv, WAYLAND_DISPLAY="wayland-factorio", SDL_VIDEODRIVER="wayland")
 log = open(f"{run}/render/client.log", "w")
-proc = subprocess.Popen(["flock", "-w", "600", "/tmp/sayu-gpu.lock", factorio, "-c", f"{run}/render/config.ini", "--mod-directory", mods,
+proc = subprocess.Popen(["flock", "-w", "600", os.environ.get("GPU_LOCK", "/tmp/gpu.lock"), factorio, "-c", f"{run}/render/config.ini", "--mod-directory", mods,
                          "--load-game", f"{run}/start.zip", "--disable-audio", "--window-size", "1280x720"], env=env, stdout=log, stderr=log)
 output = f"{run}/render/data/script-output"
 start = time.time()

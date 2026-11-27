@@ -616,8 +616,8 @@ impl Sim {
         }
     }
 
-    /// Steps per queue submission. On natto's iGPU (which also drives the
-    /// desktop) a single ~1.6 s submission tripped amdgpu's ring timeout and
+    /// Steps per queue submission. On an AMD iGPU that also drives the
+    /// desktop, a single ~1.6 s submission tripped amdgpu's ring timeout and
     /// reset the gfx ring; keep each submission to tens of milliseconds.
     /// Cost units per cell: k + 4 per channel (+12 for mixing), calibrated so
     /// C = 1, k = 10 at 512^2 runs 8 steps (~25 ms on a Radeon 780M).

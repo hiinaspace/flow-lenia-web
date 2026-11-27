@@ -54,7 +54,7 @@ Next: directed rule search.
 ## Run
 
 ```sh
-cargo run --release -p viewer            # natto; add --size 1024 on a big GPU
+cargo run --release -p viewer            # add --size 1024 on a big GPU
 ```
 
 Left drag paints mass, right drag erases. Keys: space play/pause, `.` step,
@@ -62,7 +62,7 @@ Left drag paints mass, right drag erases. Keys: space play/pause, `.` step,
 file in `crates/sim/shaders/` and the viewer reloads it; a broken shader
 shows its error in the side panel and the previous pipelines keep running.
 
-On NixOS (sayu): `nix-shell --run 'cargo run --release -p viewer'`.
+On NixOS: `nix-shell --run 'cargo run --release -p viewer'`.
 `shell.nix` puts `/run/opengl-driver/lib` on the library path; without it
 wgpu silently falls back to llvmpipe on the CPU.
 

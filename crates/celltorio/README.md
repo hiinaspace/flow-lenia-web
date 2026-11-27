@@ -109,7 +109,7 @@ Scenes: `grow`, `lab-shut`, `lab-move`, `iron-out`.
 | Death | Output stuck 90 s, or starved 150 s; the body returns to the ground as items | S's rule |
 | Back-pressure | With no taker anywhere, a machine holds its output | Factorio |
 
-Notes on sources are in `research_notes/Organic logistics/` (local, untracked).
+Notes on sources are kept locally and are not part of this repository.
 
 Items are solid. An item queues behind its own kind and jostles past others, so one
 queue can't gridlock the rest. Routing maps also read recent traffic: another item's
